@@ -391,6 +391,9 @@ where
             snippet: message.snippet.clone(),
             unread: !message.read,
             last_message_ts: message.timestamp,
+            has_attachment: !attachments.is_empty(),
+            is_starred: false,
+            to: message.to.clone(),
         };
         let body = MessageBody {
             id: message.id,
@@ -602,6 +605,9 @@ mod tests {
             snippet: "A local op waits for sync.".to_string(),
             unread: true,
             last_message_ts: 7,
+            has_attachment: false,
+            is_starred: false,
+            to: vec!["sync@example.test".to_string()],
         };
         let body = MessageBody {
             id: MessageId("message:sync".to_string()),
@@ -771,6 +777,9 @@ mod tests {
             snippet: "Local snippet".to_string(),
             unread: true,
             last_message_ts: 7,
+            has_attachment: false,
+            is_starred: false,
+            to: vec!["conflict@example.test".to_string()],
         };
         let body = MessageBody {
             id: MessageId("message:conflict".to_string()),
@@ -857,6 +866,9 @@ mod tests {
             snippet: "Local snippet".to_string(),
             unread: true,
             last_message_ts: 7,
+            has_attachment: false,
+            is_starred: false,
+            to: vec!["confirmed@example.test".to_string()],
         };
         let body = MessageBody {
             id: MessageId("message:confirmed".to_string()),

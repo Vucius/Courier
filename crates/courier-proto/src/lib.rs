@@ -193,6 +193,9 @@ pub struct ThreadSummary {
     pub snippet: String,
     pub unread: bool,
     pub last_message_ts: i64,
+    pub has_attachment: bool,
+    pub is_starred: bool,
+    pub to: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,7 +383,6 @@ pub enum EngineCommand {
     SetNotificationsQuietFor(i64),
     ListConflicts,
     ResolveConflict(MessageId, ConflictResolution),
-    Snooze(MessageId, i64),
     Search(String),
 }
 

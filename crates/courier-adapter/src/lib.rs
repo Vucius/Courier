@@ -1267,7 +1267,7 @@ async fn fetch_imap_delta(
     cursor: SyncCursor,
 ) -> Result<RemoteDelta> {
     let mut session = open_tls_imap_session(&account, &plan, secret_resolver.as_ref()).await?;
-    let remote_mailbox = remote_mailbox_name(&account.id.0, &mailbox.0);
+    let remote_mailbox = remote_mailbox_name(&account, &mailbox.0);
     let selected = session
         .select(&remote_mailbox)
         .await
@@ -1425,7 +1425,7 @@ async fn apply_imap_ops(
                 mailbox_id,
             } => {
                 let uid = imap_uid_from_message_id(&message_id)?;
-                let target = remote_mailbox_name(&account.id.0, &mailbox_id);
+                let target = remote_mailbox_name(&account, &mailbox_id);
                 if let Err(error) = session.uid_mv(uid.to_string(), &target).await {
                     tracing::warn!(
                         uid,
@@ -1610,8 +1610,8 @@ fn remote_mailbox_id(account_id: &str, remote_name: &str) -> MailboxId {
     MailboxId(format!("{account_id}:remote:{}", hex_encode(remote_name)))
 }
 
-fn remote_mailbox_name(account_id: &str, mailbox_id: &str) -> String {
-    if let Some(remote) = mailbox_id.strip_prefix(&format!("{account_id}:remote:")) {
+fn remote_mailbox_name(account: &AccountConfig, mailbox_id: &str) -> String {
+    if let Some(remote) = mailbox_id.strip_prefix(&format!("{}:remote:", account.id.0)) {
         return hex_decode(remote).unwrap_or_else(|| remote.replace('-', "/"));
     }
 
@@ -1620,14 +1620,35 @@ fn remote_mailbox_name(account_id: &str, mailbox_id: &str) -> String {
         .next()
         .unwrap_or(mailbox_id)
         .to_ascii_lowercase();
-    match role.as_str() {
-        "inbox" => "INBOX".to_string(),
-        "sent" => "Sent".to_string(),
-        "drafts" => "Drafts".to_string(),
-        "archive" => "Archive".to_string(),
-        "trash" => "Trash".to_string(),
-        "spam" | "junk" => "Spam".to_string(),
-        other => other.to_string(),
+
+    match account.provider {
+        ProviderKind::Gmail => match role.as_str() {
+            "inbox" => "INBOX".to_string(),
+            "sent" => "[Gmail]/Sent Mail".to_string(),
+            "drafts" => "[Gmail]/Drafts".to_string(),
+            "archive" => "[Gmail]/All Mail".to_string(),
+            "trash" => "[Gmail]/Trash".to_string(),
+            "spam" | "junk" => "[Gmail]/Spam".to_string(),
+            other => other.to_string(),
+        },
+        ProviderKind::Outlook => match role.as_str() {
+            "inbox" => "INBOX".to_string(),
+            "sent" => "Sent Items".to_string(),
+            "drafts" => "Drafts".to_string(),
+            "archive" => "Archive".to_string(),
+            "trash" => "Deleted Items".to_string(),
+            "spam" | "junk" => "Junk Email".to_string(),
+            other => other.to_string(),
+        },
+        _ => match role.as_str() {
+            "inbox" => "INBOX".to_string(),
+            "sent" => "Sent".to_string(),
+            "drafts" => "Drafts".to_string(),
+            "archive" => "Archive".to_string(),
+            "trash" => "Trash".to_string(),
+            "spam" | "junk" => "Spam".to_string(),
+            other => other.to_string(),
+        },
     }
 }
 
@@ -1873,7 +1894,7 @@ async fn fetch_jmap_delta(
     let auth = resolve_jmap_auth_secret(&account, &plan, secret_resolver.as_ref())?;
     let session = fetch_jmap_session(&plan, &auth).await?;
     let account_id = jmap_mail_account_id(&session)?;
-    let jmap_mailbox_id = remote_mailbox_name(&account.id.0, &mailbox.0);
+    let jmap_mailbox_id = remote_mailbox_name(&account, &mailbox.0);
     let query = jmap_method_call(
         &session.api_url,
         &auth,
@@ -2708,7 +2729,7 @@ impl MailRemote for JmapRemote {
                     }
                     RemoteOp::Move { message_id, mailbox_id } => {
                         let id = jmap_id_from_message_id(&account.id.0, &MessageId(message_id))?;
-                        let target = remote_mailbox_name(&account.id.0, &mailbox_id);
+                        let target = remote_mailbox_name(&account, &mailbox_id);
                         update.insert(id, json!({ "mailboxIds": { target: true } }));
                     }
                     RemoteOp::Delete { message_id } => {

@@ -737,6 +737,9 @@ impl Storage {
             snippet: draft_snippet(&parsed.body.content),
             unread: true,
             last_message_ts: unix_timestamp(),
+            has_attachment: !parsed.attachments.is_empty(),
+            is_starred: false,
+            to: parsed.headers.to.clone(),
         };
         let body = MessageBody {
             id: message_id.clone(),
@@ -1690,6 +1693,9 @@ impl Storage {
             snippet,
             unread: false,
             last_message_ts: timestamp,
+            has_attachment: !draft.attachments.is_empty(),
+            is_starred: false,
+            to: draft.to.clone(),
         };
         let body = MessageBody {
             id: message_id.clone(),
@@ -1859,7 +1865,10 @@ SELECT
     COALESCE(m."from", ''),
     COALESCE(m.snippet, ''),
     CASE WHEN t.unread_count > 0 THEN 1 ELSE 0 END,
-    t.last_message_ts
+    t.last_message_ts,
+    CASE WHEN COALESCE(m.has_attachments, 0) > 0 THEN 1 ELSE 0 END,
+    CASE WHEN (COALESCE(m.flags, 0) & 8) != 0 THEN 1 ELSE 0 END,
+    COALESCE(m."to", '')
 FROM threads t
 JOIN accounts a ON a.id = t.account_id
 LEFT JOIN messages m ON m.id = (
@@ -1886,7 +1895,10 @@ SELECT
     COALESCE(m."from", ''),
     COALESCE(m.snippet, ''),
     CASE WHEN t.unread_count > 0 THEN 1 ELSE 0 END,
-    t.last_message_ts
+    t.last_message_ts,
+    CASE WHEN COALESCE(m.has_attachments, 0) > 0 THEN 1 ELSE 0 END,
+    CASE WHEN (COALESCE(m.flags, 0) & 8) != 0 THEN 1 ELSE 0 END,
+    COALESCE(m."to", '')
 FROM threads t
 JOIN accounts a ON a.id = t.account_id
 LEFT JOIN messages m ON m.id = (
@@ -1911,7 +1923,10 @@ SELECT DISTINCT
     COALESCE(m."from", ''),
     COALESCE(m.snippet, ''),
     CASE WHEN t.unread_count > 0 THEN 1 ELSE 0 END,
-    t.last_message_ts
+    t.last_message_ts,
+    CASE WHEN COALESCE(m.has_attachments, 0) > 0 THEN 1 ELSE 0 END,
+    CASE WHEN (COALESCE(m.flags, 0) & 8) != 0 THEN 1 ELSE 0 END,
+    COALESCE(m."to", '')
 FROM message_search_fts fts
 JOIN messages m ON m.id = fts.message_id
 JOIN threads t ON t.id = m.thread_id
@@ -1933,7 +1948,10 @@ SELECT DISTINCT
     COALESCE(m."from", ''),
     COALESCE(m.snippet, ''),
     CASE WHEN t.unread_count > 0 THEN 1 ELSE 0 END,
-    t.last_message_ts
+    t.last_message_ts,
+    CASE WHEN COALESCE(m.has_attachments, 0) > 0 THEN 1 ELSE 0 END,
+    CASE WHEN (COALESCE(m.flags, 0) & 8) != 0 THEN 1 ELSE 0 END,
+    COALESCE(m."to", '')
 FROM message_search_fts fts
 JOIN messages m ON m.id = fts.message_id
 JOIN threads t ON t.id = m.thread_id
@@ -1972,6 +1990,9 @@ fn thread_summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSu
         snippet: row.get(4)?,
         unread: row.get::<_, i64>(5)? != 0,
         last_message_ts: row.get(6)?,
+        has_attachment: row.get::<_, i64>(7)? != 0,
+        is_starred: row.get::<_, i64>(8)? != 0,
+        to: split_recipients(&row.get::<_, String>(9)?),
     })
 }
 
@@ -2480,6 +2501,9 @@ mod tests {
             snippet: "Storage search should find this thread.".to_string(),
             unread: true,
             last_message_ts: 42,
+            has_attachment: false,
+            is_starred: false,
+            to: vec!["tester@example.test".to_string()],
         };
         let body = MessageBody {
             id: MessageId("message:test".to_string()),

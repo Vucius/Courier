@@ -230,6 +230,7 @@ impl EngineRuntime {
 
         let search = SearchIndex::new(storage.clone());
         let mut send_queue_tick = tokio::time::interval(Duration::from_secs(5));
+        let mut sync_tick = tokio::time::interval(Duration::from_secs(120));
 
         let _ = self.event_tx.send(EngineEvent::Ready);
         self.publish_notification_policy();
@@ -245,6 +246,18 @@ impl EngineRuntime {
                 }
                 _ = send_queue_tick.tick() => {
                     self.run_due_send_queue(&storage).await;
+                }
+                _ = sync_tick.tick() => {
+                    if self.network_online {
+                        let accounts_res = storage.list_accounts();
+                        if let Ok(accounts) = accounts_res {
+                            for account in accounts {
+                                if account.enabled && account.id.0 != "local-demo" {
+                                    self.handle_command(EngineCommand::SyncNow(account.id), &storage, &search).await;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -951,9 +964,6 @@ impl EngineRuntime {
             EngineCommand::RetryAttachmentDownload(attachment_id) => {
                 self.mark_attachment_downloading(storage, &attachment_id);
                 self.fetch_attachment(storage, &attachment_id).await;
-            }
-            EngineCommand::Snooze(message_id, run_at) => {
-                tracing::info!(?message_id, run_at, "queued snooze command");
             }
             EngineCommand::Search(query) => {
                 let results = if query.trim().is_empty() {
@@ -1931,7 +1941,7 @@ fn publish_attachment_missing(
     )));
 }
 
-fn open_with_system_default(path: &str) -> std::io::Result<()> {
+pub fn open_with_system_default(path: &str) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("rundll32")
@@ -1990,6 +2000,11 @@ fn notification_key(notification: &DesktopNotification) -> String {
 }
 
 fn seed_demo_data(storage: &Storage) -> Result<()> {
+    let accounts = storage.list_accounts()?;
+    if accounts.iter().any(|a| a.id.0 != "local-demo") {
+        return Ok(());
+    }
+
     let account = AccountSummary {
         id: AccountId("local-demo".to_string()),
         email: "you@example.test".to_string(),
@@ -2108,6 +2123,9 @@ fn demo_threads(account_id: AccountId) -> Vec<(ThreadSummary, MessageBody)> {
                     snippet: snippet.to_string(),
                     unread,
                     last_message_ts: timestamp,
+                    has_attachment: false,
+                    is_starred: false,
+                    to: vec!["you@example.test".to_string()],
                 };
                 let body = MessageBody {
                     id: MessageId(message_id.to_string()),

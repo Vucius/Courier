@@ -408,8 +408,15 @@ fn normalize_body_bytes(value: &[u8]) -> Vec<u8> {
     output
 }
 
-fn decode_text(value: &[u8], _charset: Option<&str>) -> String {
-    String::from_utf8_lossy(value).to_string()
+fn decode_text(value: &[u8], charset: Option<&str>) -> String {
+    if let Some(charset) = charset {
+        let encoding_opt = encoding_rs::Encoding::for_label(charset.as_bytes());
+        if let Some(encoding) = encoding_opt {
+            let (cow, _encoding_used, _had_errors) = encoding.decode(value);
+            return cow.into_owned();
+        }
+    }
+    String::from_utf8_lossy(value).into_owned()
 }
 
 fn sanitize_attachment_id(value: &str) -> String {

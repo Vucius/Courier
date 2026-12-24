@@ -31,6 +31,8 @@ pub enum Message {
     MailboxSelected(Option<MailboxId>, String),
     AddAccount,
     Compose,
+    ComposeReply,
+    ComposeForward,
     CloseCompose,
     ReplyInline,
     CloseInlineReply,
@@ -329,6 +331,45 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.status = "Draft ready".to_string();
             Task::none()
         }
+        Message::ComposeReply => {
+            if let Some(body) = app.selected_body.as_ref() {
+                let reply_to = body.from.clone();
+                let subject = reply_subject(&body.subject);
+                let text_body = format!("\n\n{} wrote:\n> {}", body.from, body.body.replace('\n', "\n> "));
+                app.view_mode = ViewMode::Compose;
+                app.inline_reply_open = false;
+                app.context_thread = None;
+                start_view_transition(app, "Compose");
+                app.draft_to = reply_to;
+                app.draft_subject = subject;
+                app.draft_body = text_body;
+                app.status = "Reply ready".to_string();
+            } else {
+                app.status = "Select a message to reply".to_string();
+            }
+            Task::none()
+        }
+        Message::ComposeForward => {
+            if let Some(body) = app.selected_body.as_ref() {
+                let subject = if body.subject.to_ascii_lowercase().starts_with("fwd:") {
+                    body.subject.clone()
+                } else {
+                    format!("Fwd: {}", body.subject)
+                };
+                let text_body = format!("\n\n---------- Forwarded message ---------\nFrom: {}\nTo: {}\nSubject: {}\n\n{}", body.from, body.to.join(", "), body.subject, body.body);
+                app.view_mode = ViewMode::Compose;
+                app.inline_reply_open = false;
+                app.context_thread = None;
+                start_view_transition(app, "Compose");
+                app.draft_to = String::new();
+                app.draft_subject = subject;
+                app.draft_body = text_body;
+                app.status = "Forward ready".to_string();
+            } else {
+                app.status = "Select a message to forward".to_string();
+            }
+            Task::none()
+        }
         Message::CloseCompose => {
             app.view_mode = ViewMode::Reader;
             start_view_transition(app, "Reader");
@@ -539,7 +580,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                         "draft:{}",
                         app.draft_subject.trim().replace(' ', "-")
                     )),
-                    account_id: AccountId("local-demo".to_string()),
+                    account_id: active_account_id(app),
                     to: split_csv(&app.draft_to),
                     cc: Vec::new(),
                     bcc: Vec::new(),
@@ -1784,6 +1825,25 @@ fn thread_context_menu<'a>(app: &'a App, thread_id: &'a ThreadId) -> Element<'a,
 fn global_banners_view(app: &App) -> Element<'_, Message> {
     let mut banner_row = row![].spacing(16).align_y(iced::Alignment::Center);
 
+    let pending_send = app
+        .send_queue
+        .iter()
+        .find(|item| item.status == "pending" && item.retry_count == 0);
+    if let Some(item) = pending_send {
+        banner_row = banner_row.push(
+            row![
+                Icon::Send.view_styled(16.0, crate::theme::ACCENT),
+                text("Sending message...").size(13).color(crate::theme::TEXT),
+                crate::components::action_bar::button_text(
+                    "Undo",
+                    Message::CancelSend(item.draft_id.clone()),
+                )
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+        );
+    }
+
     if !app.conflicts.is_empty() {
         let text_lbl = if app.conflicts.len() == 1 {
             "1 sync conflict".to_string()
@@ -2267,6 +2327,26 @@ fn enabled_account_ids(app: &App) -> Vec<AccountId> {
         .collect()
 }
 
+fn active_account_id(app: &App) -> AccountId {
+    if let Some(mb_id) = &app.selected_mailbox_id {
+        if let Some(mb) = app.mailboxes.iter().find(|m| &m.id == mb_id) {
+            return mb.account_id.clone();
+        }
+    }
+    if let Some(thread_id) = &app.selected_thread {
+        if let Some(thread) = app.threads.iter().find(|t| &t.id == thread_id) {
+            return thread.account_id.clone();
+        }
+    }
+    if let Some(acc) = app.accounts.iter().find(|a| a.enabled) {
+        return acc.id.clone();
+    }
+    if let Some(acc) = app.accounts.first() {
+        return acc.id.clone();
+    }
+    AccountId("local-demo".to_string())
+}
+
 fn render_message_body(body: &MessageBody) -> RenderTree {
     if body.content_type.to_ascii_lowercase().contains("html") {
         render_tree_from_html(&body.body)
@@ -2617,10 +2697,8 @@ fn selected_account_provider(
 }
 
 fn selected_account_auth_type(app: &App, defaults: Option<&MailProviderDefaults>) -> AuthType {
-    if !app.account_manual_config {
-        if let Some(defaults) = defaults {
-            return defaults.auth_type.clone();
-        }
+    if let Some(defaults) = defaults.filter(|_| !app.account_manual_config) {
+        return defaults.auth_type.clone();
     }
 
     edited_account(app)

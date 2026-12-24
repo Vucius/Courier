@@ -97,18 +97,30 @@ fn matches_filters(thread: &ThreadSummary, filters: &[SearchFilter]) -> bool {
     filters.iter().all(|filter| match filter {
         SearchFilter::Keyword(value) => contains_anywhere(thread, value),
         SearchFilter::From(value) => thread.sender.to_lowercase().contains(&value.to_lowercase()),
+        SearchFilter::To(value) => thread.to.iter().any(|to| to.to_lowercase().contains(&value.to_lowercase())),
         SearchFilter::Subject(value) => thread
             .subject
             .to_lowercase()
             .contains(&value.to_lowercase()),
         SearchFilter::Account(value) => thread.account_id.0 == *value,
         SearchFilter::IsUnread => thread.unread,
-        SearchFilter::To(_)
-        | SearchFilter::Folder(_)
-        | SearchFilter::HasAttachment
-        | SearchFilter::IsStarred
-        | SearchFilter::Before(_)
-        | SearchFilter::After(_) => true,
+        SearchFilter::HasAttachment => thread.has_attachment,
+        SearchFilter::IsStarred => thread.is_starred,
+        SearchFilter::Folder(_) => true, // Folder filtering is typically handled at the SQL query level by restricting mailbox
+        SearchFilter::Before(value) => {
+            if let Some(ts) = parse_date_to_timestamp(value) {
+                thread.last_message_ts < ts
+            } else {
+                true
+            }
+        }
+        SearchFilter::After(value) => {
+            if let Some(ts) = parse_date_to_timestamp(value) {
+                thread.last_message_ts > ts
+            } else {
+                true
+            }
+        }
     })
 }
 
@@ -117,4 +129,41 @@ fn contains_anywhere(thread: &ThreadSummary, value: &str) -> bool {
     thread.subject.to_lowercase().contains(&value)
         || thread.sender.to_lowercase().contains(&value)
         || thread.snippet.to_lowercase().contains(&value)
+}
+
+fn parse_date_to_timestamp(date: &str) -> Option<i64> {
+    let parts: Vec<&str> = date.split('-').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let year: i32 = parts[0].parse().ok()?;
+    let month: u32 = parts[1].parse().ok()?;
+    let day: u32 = parts[2].parse().ok()?;
+
+    if !(1970..=2100).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let mut days = 0;
+    for y in 1970..year {
+        days += if is_leap_year(y) { 366 } else { 365 };
+    }
+    for m in 1..month {
+        days += days_in_month(year, m);
+    }
+    days += day - 1;
+
+    Some((days as i64) * 86400)
+}
+
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap_year(year) { 29 } else { 28 },
+        _ => 31,
+    }
 }
