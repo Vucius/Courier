@@ -1,7 +1,7 @@
 # Courier 方向调研、现状审计与改进方案
 
 > 审计日期：2026-12-25  
-> 状态：待研判（未改动业务代码，已完成 `target/` 停止追踪的仓库止血清理）
+> 状态：方向已定稿（4 项核心决策已拍板收敛；未改动业务代码，已完成 `target/` 停止追踪的仓库止血清理）
 
 ---
 
@@ -70,44 +70,44 @@
 
 ---
 
-## 4. 分阶段改进方案
+## 4. 分阶段改进方案（按项目初心收敛后）
 
 ### P0：仓库卫生与高风险止血（高 ROI、低成本）
-- [x] 执行 `git rm -r --cached target` 停止追踪构建产物（保留本地 `target/` 缓存）。
-- [ ] （待确认）如希望同步把 `.git` 历史从 125.33 MB 瘦身，再决定是否使用 `git-filter-repo` 重写历史并 force-push。
+- [x] 执行 `git rm -r --cached target` 停止追踪构建产物（保留本地 `target/` 缓存；默认维持现有 Git 历史不强制重写，避免历史改写风险，若后续确需体积瘦身再专项执行）。
 - [ ] **用 `ammonia` 替换 `courier-security` 的手写 HTML 清洗逻辑**：
   - 保留远程图片拦截（`data-courier-remote-image="blocked"` 改写可基于 `ammonia::Builder::attribute_filter` 实现）、日志脱敏与附件风险分级；
   - 显式放行 `table` / `thead` / `tbody` / `tfoot` / `tr` / `td` / `th` 及 `colspan`、`rowspan`，修复当前 `courier-render` 读取不到跨行跨列的 Bug。
 - [ ] **用 `mail-parser` 替换 `courier-mime` 内部解析实现**（保持现有对外类型边界不变，降低对上游 crate 的改动）。
-- [ ] **统一 TLS 栈**：优先将 IMAP 侧也切换至 `rustls`（如配合 `tokio-rustls` / `async-imap`），或根据目标用户企业证书需求统一到 `native-tls`。
+- [ ] **统一 TLS 栈**：消除 IMAP（`async-native-tls`）与 SMTP（`rustls`）双栈混用，优先将 IMAP 侧也切换至 `rustls`（建议搭配系统证书校验器以兼容企业/自签 IMAP 服务器）。
 
-### P1：搜索与协议能力补齐
-- [ ] **CJK 搜索升级**：
-  - 快速方案：将 `message_search_fts` 迁至 `tokenize='trigram'`，并在 `courier-search` 中对 `< 3` 字符查询做 `LIKE` 降级（并补写数据库迁移与重建索引脚本）；
-  - 进阶方案：评估嵌入 **`lindera-sqlite`**，保留单文件 SQLite 架构的同时获得真正的中/日/韩分词质量。
-- [ ] **优先打磨 Generic IMAP + JMAP 双核心**：
-  - 完善 IMAP 增量同步（UIDVALIDITY / HIGHESTMODSEQ / EXPUNGE / IDLE）与 `BODYSTRUCTURE` 按需拉取附件；
-  - 补全 `JmapRemote` 的 `queryChanges`、发信与写回语义（配合 Fastmail、Stalwart 等现代服务器，体验远优于 IMAP）。
-- [ ] **OAuth2 务实策略**：
-  - 在设置 UI 与文档中明确支持 **BYOC（用户自填 `client_id` / 环境变量）** + loopback PKCE + 系统钥匙串安全存储；
-  - 仅在有明确商业化/预算规划时再推进 Google CASA 审计与官方 OAuth 上架。
+### P1：搜索与主流邮箱协议闭环
+- [ ] **CJK 搜索升级（零依赖方案）**：
+  - 直接采用 SQLite 内置 FTS5 `tokenize='trigram'`，并在 `courier-search` 中对 `< 3` 字符查询做 `LIKE` 降级（补写数据库迁移与重建索引逻辑）；
+  - 不引入 `lindera-sqlite` 或 `Tantivy` 等重型分词/索引依赖，坚守单二进制轻量与单 SQLite 存储边界。
+- [ ] **按桌面客户端真实使用优先级打磨协议适配器**：
+  1. **Generic IMAP/SMTP（第一优先级）**：完善 IMAP 增量同步（`UIDVALIDITY` / `HIGHESTMODSEQ` / `EXPUNGE` / `IDLE`）与 `BODYSTRUCTURE` 按需拉取附件；
+  2. **Gmail / Outlook（第二优先级，务实打通）**：不做高成本商业合规上架审计（如 Google CASA），通过支持 **应用专用密码（App Password）+ BYOC（用户自填 `client_id` / 环境变量）** + loopback PKCE + 系统钥匙串安全存储，确保主流邮箱日常可用；
+  3. **JMAP（第三优先级）**：在主流 IMAP/SMTP 与 Gmail/Outlook 路径稳定后，再补全 `JmapRemote` 的 `queryChanges`、发信与写回语义。
 
-### P2：阅读器双模体验与差异化能力
-- [ ] **阅读器双模切换**：
-  - 默认保持当前的 **纯原生安全 Reader 模式**（无 JS、无追踪像素、极快、风格统一）；
-  - 针对复杂账单/Newsletter，提供一键切换到**严格沙箱/CSP + 默认断网的 WebView 原样视图**（可选 feature，避免强制拉重依赖）。
-- [ ] **探索 AI-native / MCP 差异化**：
-  - 依托 Courier 极佳的 Local-first SQLite + `op_queue` 边界，提供一个**受权限控制的本地 CLI / MCP Server**（类似 `himalaya mcp`）：支持只读检索、摘要草拟、写入本地草稿箱，而**所有发信与破坏性操作必须经由 UI 人工确认**，兼顾安全与 2026 年的 Agent 工作流需求。
+### P2：纯原生阅读器深化（坚守「去浏览器化」初心）
+- [ ] **深耕 100% 纯 `iced` `RenderTree` 原生渲染**：
+  - 继续完善表格排版、引用折叠、内联 CID/附件图片渲染与链接点击确认，覆盖 95%+ 日常邮件阅读需求；
+  - **明确不内嵌 WebView**，规避跨平台子窗口焦点/滚动/DPI 兼容泥潭、Linux `webkit2gtk` 依赖膨胀以及浏览器引擎/CSS 侧信道安全攻击面。
+- [ ] **长尾复杂邮件外部逃生口**：
+  - 针对极少数排版极度复杂的营销画报邮件，仅提供「用系统默认浏览器打开清洗后的本地离线临时 HTML（默认禁远程资源）」按钮。
 
-### P3：交付与质量工程
+### P3：交付、质量工程与远期扩展
 - [ ] 用 Dovecot / 真实邮件畸形语料建立 `courier-mime` + `courier-security` 回归测试集（覆盖嵌套转发、GBK/ISO-2022-JP/UTF-8 编码、XSS 载荷、内联 CID 图片）。
 - [ ] 完善 CI：补充 `cargo clippy`、`cargo test`、跨平台构建验证，以及按需跟进 `iced 0.14`。
+- [ ] **（远期延后/冻结）本地 CLI / MCP 接口**：待桌面端收发、同步、阅读核心闭环彻底打磨稳定后再作为可选周边评估，现阶段不占用主线开发精力。
 
 ---
 
-## 5. 待研判决策项
+## 5. 已拍板决策结论（2026-12-25）
 
-1. **历史瘦身**：是否需要用 `git-filter-repo` 彻底清除历史中的 `target/` 提交并 force-push（若只有个人开发且无外部 Fork，收益大且风险低）？
-2. **HTML 渲染策略**：坚持 100% 纯 Iced `RenderTree`，还是接受可选 feature 的沙箱 WebView 原样模式？
-3. **CJK 搜索选型**：先上零依赖的 FTS5 `trigram` + 2 字词降级，还是直接引入 `lindera-sqlite`？
-4. **产品主战场**：定位「极客/隐私友好型 Generic IMAP + JMAP + 本地 MCP 邮件客户端」（BYOC OAuth2），还是投入合规成本做大众向 Gmail/Outlook 官方上架？
+围绕 Courier「纯 Rust 原生、轻快安全、Local-first 的 Mailspring 风格实用桌面邮件客户端」核心定位，4 项关键决策拍板如下：
+
+1. **Git 历史瘦身**：维持当前「已停止追踪 `target/`」状态即可，默认不重写历史/不 force-push（若后续作为纯个人无外部协作者分支需清理历史体积，再单独确认执行）。
+2. **HTML 渲染策略**：**坚持 100% 纯 `iced` `RenderTree` 原生安全渲染，不内嵌 WebView**；长尾复杂排版邮件仅通过「外部系统浏览器打开离线清洗版 HTML」作为逃生口。
+3. **CJK 搜索选型**：**采用零新增依赖的 SQLite FTS5 `trigram` + 短词（1~2 字）`LIKE` 降级**，不引入 `lindera-sqlite` / `Tantivy`，避免词典体积膨胀。
+4. **产品主战场**：聚焦**轻量、隐私安全的纯原生桌面邮件客户端**——按「Generic IMAP/SMTP 第一 → Gmail / Outlook（BYOC OAuth2 / 应用专用密码）第二 → JMAP 第三」推进协议闭环；本地 CLI / MCP 延后至桌面核心体验完全稳定之后再议。
