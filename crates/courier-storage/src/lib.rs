@@ -2459,7 +2459,10 @@ pub fn plan_search_query(query: &str) -> SearchQueryPlan {
     }
 }
 
-fn build_search_sql(plan: &SearchQueryPlan, mailbox_id: Option<&MailboxId>) -> (String, Vec<String>) {
+fn build_search_sql(
+    plan: &SearchQueryPlan,
+    mailbox_id: Option<&MailboxId>,
+) -> (String, Vec<String>) {
     let mut sql = String::from(SEARCH_SELECT_PROJECTION);
     let mut bind_params = Vec::new();
 
