@@ -896,8 +896,10 @@ impl Storage {
         let (sql, bind_params) = build_search_sql(&plan, mailbox_id);
         let connection = self.connection()?;
         let mut statement = connection.prepare(&sql)?;
-        let rows =
-            statement.query_map(params_from_iter(bind_params.iter()), thread_summary_from_row)?;
+        let rows = statement.query_map(
+            params_from_iter(bind_params.iter()),
+            thread_summary_from_row,
+        )?;
         collect_rows(rows)
     }
 
@@ -2477,12 +2479,16 @@ JOIN accounts a ON a.id = t.account_id
 JOIN message_mailboxes mm ON mm.message_id = m.id",
         );
         if mailbox_id.is_none() {
-            sql.push_str("
-JOIN mailboxes mb ON mb.id = mm.mailbox_id");
+            sql.push_str(
+                "
+JOIN mailboxes mb ON mb.id = mm.mailbox_id",
+            );
         }
         bind_params.push(fts_query);
-        sql.push_str("
-WHERE message_search_fts MATCH ?1");
+        sql.push_str(
+            "
+WHERE message_search_fts MATCH ?1",
+        );
     } else {
         sql.push_str(
             "
@@ -2493,29 +2499,39 @@ JOIN accounts a ON a.id = t.account_id
 JOIN message_mailboxes mm ON mm.message_id = m.id",
         );
         if mailbox_id.is_none() {
-            sql.push_str("
-JOIN mailboxes mb ON mb.id = mm.mailbox_id");
+            sql.push_str(
+                "
+JOIN mailboxes mb ON mb.id = mm.mailbox_id",
+            );
         }
-        sql.push_str("
-WHERE 1 = 1");
+        sql.push_str(
+            "
+WHERE 1 = 1",
+        );
     }
 
     match mailbox_id {
         Some(mailbox_id) => {
             bind_params.push(mailbox_id.0.clone());
             let idx = bind_params.len();
-            sql.push_str(&format!("
-  AND mm.mailbox_id = ?{idx}"));
+            sql.push_str(&format!(
+                "
+  AND mm.mailbox_id = ?{idx}"
+            ));
         }
         None => {
-            sql.push_str("
+            sql.push_str(
+                "
   AND mb.role = 'inbox'
-  AND (m.flags & 4) = 0");
+  AND (m.flags & 4) = 0",
+            );
         }
     }
 
-    sql.push_str("
-  AND a.enabled = 1");
+    sql.push_str(
+        "
+  AND a.enabled = 1",
+    );
 
     for short_term in &plan.short_terms {
         bind_params.push(escape_like_pattern(short_term));
@@ -2526,8 +2542,10 @@ WHERE 1 = 1");
         ));
     }
 
-    sql.push_str("
-ORDER BY t.last_message_ts DESC");
+    sql.push_str(
+        "
+ORDER BY t.last_message_ts DESC",
+    );
     (sql, bind_params)
 }
 
@@ -3054,7 +3072,9 @@ SGVsbG8=
                 .expect("seed legacy unicode61 fts");
         }
 
-        let report = storage.initialize_with_report().expect("upgrade to trigram");
+        let report = storage
+            .initialize_with_report()
+            .expect("upgrade to trigram");
         assert!(
             report
                 .compatibility_steps
@@ -3081,11 +3101,38 @@ SGVsbG8=
         assert!(ddl.to_ascii_lowercase().contains("trigram"));
         drop(connection);
 
-        assert_eq!(storage.search_threads("报销单").expect("trigram subject").len(), 1);
-        assert_eq!(storage.search_threads("差旅费").expect("trigram body").len(), 1);
-        assert_eq!(storage.search_threads("发票").expect("2-char fallback").len(), 1);
-        assert_eq!(storage.search_threads("税").expect("1-char fallback").len(), 1);
-        assert_eq!(storage.search_threads("发票 报销单").expect("mixed search").len(), 1);
+        assert_eq!(
+            storage
+                .search_threads("报销单")
+                .expect("trigram subject")
+                .len(),
+            1
+        );
+        assert_eq!(
+            storage
+                .search_threads("差旅费")
+                .expect("trigram body")
+                .len(),
+            1
+        );
+        assert_eq!(
+            storage
+                .search_threads("发票")
+                .expect("2-char fallback")
+                .len(),
+            1
+        );
+        assert_eq!(
+            storage.search_threads("税").expect("1-char fallback").len(),
+            1
+        );
+        assert_eq!(
+            storage
+                .search_threads("发票 报销单")
+                .expect("mixed search")
+                .len(),
+            1
+        );
 
         std::fs::remove_dir_all(data_dir).expect("remove test data");
     }

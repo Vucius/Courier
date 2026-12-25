@@ -2786,7 +2786,10 @@ impl MailRemote for JmapRemote {
                         }
                         update.insert(id, json!({ "keywords": keywords }));
                     }
-                    RemoteOp::Move { message_id, mailbox_id } => {
+                    RemoteOp::Move {
+                        message_id,
+                        mailbox_id,
+                    } => {
                         let id = jmap_id_from_message_id(&account.id.0, &MessageId(message_id))?;
                         let target = remote_mailbox_name(&account, &mailbox_id);
                         update.insert(id, json!({ "mailboxIds": { target: true } }));
@@ -2801,12 +2804,18 @@ impl MailRemote for JmapRemote {
             let mut email_set = json!({
                 "accountId": account_id,
             });
-            
+
             if !update.is_empty() {
-                email_set.as_object_mut().unwrap().insert("update".to_string(), json!(update));
+                email_set
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("update".to_string(), json!(update));
             }
             if !destroy.is_empty() {
-                email_set.as_object_mut().unwrap().insert("destroy".to_string(), json!(destroy));
+                email_set
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("destroy".to_string(), json!(destroy));
             }
 
             let _ = jmap_method_call(
@@ -2853,7 +2862,7 @@ impl MailRemote for JmapRemote {
                 .into_iter()
                 .map(|email| json!({ "email": email }))
                 .collect::<Vec<_>>();
-            
+
             let envelope = json!({
                 "mailFrom": { "email": message.from },
                 "rcptTo": rcpt_to
@@ -2900,9 +2909,7 @@ impl MailRemote for JmapRemote {
             )
             .await?;
 
-            let email_id = jmap_response_ids(&res, "Email/import")?
-                .into_iter()
-                .next();
+            let email_id = jmap_response_ids(&res, "Email/import")?.into_iter().next();
 
             Ok(SendResult {
                 remote_id: email_id,

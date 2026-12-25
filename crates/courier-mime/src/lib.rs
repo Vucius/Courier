@@ -70,12 +70,14 @@ pub fn parse_rfc822(raw: &[u8]) -> Result<ParsedMessage> {
     }
 
     let headers = extract_headers(&root);
-    let plain = collect_body_text(root.text_body().filter(|part| {
-        matches!(part.kind(), PartKind::Text) && !part.is_attachment()
-    }));
-    let html = collect_body_text(root.html_body().filter(|part| {
-        matches!(part.kind(), PartKind::Html) && !part.is_attachment()
-    }));
+    let plain = collect_body_text(
+        root.text_body()
+            .filter(|part| matches!(part.kind(), PartKind::Text) && !part.is_attachment()),
+    );
+    let html = collect_body_text(
+        root.html_body()
+            .filter(|part| matches!(part.kind(), PartKind::Html) && !part.is_attachment()),
+    );
 
     let mut attachments = Vec::new();
     for part in root.parts() {
@@ -188,7 +190,10 @@ fn raw_header_fallback(
 }
 
 fn format_mailbox(mailbox: Mailbox<'_>) -> Option<String> {
-    let name = mailbox.name().map(str::trim).filter(|value| !value.is_empty());
+    let name = mailbox
+        .name()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let address = mailbox
         .address()
         .map(str::trim)

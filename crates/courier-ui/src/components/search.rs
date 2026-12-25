@@ -18,7 +18,9 @@ pub fn view<'a>(query: &'a str) -> Element<'a, Message> {
             button(
                 row![
                     Icon::Filter.view_styled(14.0, crate::theme::TEXT_MUTED),
-                    iced::widget::text("Filter").size(12).color(crate::theme::TEXT_MUTED),
+                    iced::widget::text("Filter")
+                        .size(12)
+                        .color(crate::theme::TEXT_MUTED),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center)
@@ -43,4 +45,3 @@ pub fn view<'a>(query: &'a str) -> Element<'a, Message> {
     .width(Length::Fill)
     .into()
 }
-

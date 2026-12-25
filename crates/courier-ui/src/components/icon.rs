@@ -73,12 +73,14 @@ impl Icon {
             .height(iced::Length::Fixed(size))
     }
 
-    pub fn view_styled<'a>(self, size: f32, color: iced::Color) -> iced::widget::svg::Svg<'a, iced::Theme> {
+    pub fn view_styled<'a>(
+        self,
+        size: f32,
+        color: iced::Color,
+    ) -> iced::widget::svg::Svg<'a, iced::Theme> {
         iced::widget::svg(self.handle())
             .width(iced::Length::Fixed(size))
             .height(iced::Length::Fixed(size))
-            .style(move |_, _| iced::widget::svg::Style {
-                color: Some(color),
-            })
+            .style(move |_, _| iced::widget::svg::Style { color: Some(color) })
     }
 }

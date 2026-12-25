@@ -49,4 +49,3 @@ pub fn image_placeholder<'a>(label: &'a str) -> Element<'a, Message> {
     })
     .into()
 }
-
