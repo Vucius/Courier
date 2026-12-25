@@ -6,5 +6,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS message_search_fts USING fts5(
     from_text,
     to_text,
     snippet,
-    body
+    body,
+    tokenize = 'trigram'
 );

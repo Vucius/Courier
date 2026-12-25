@@ -28,7 +28,7 @@ publisher = "Hephaestus"
 summary = "Local-first desktop email client"
 data_dir_name = ".courier"
 config_schema = 1
-database_schema = 3
+database_schema = 4
 
 [workspace.dependencies]
 ammonia = "4.2"
