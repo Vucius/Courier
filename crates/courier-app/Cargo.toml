@@ -10,7 +10,6 @@ courier-domain.workspace = true
 courier-credential.workspace = true
 courier-proto.workspace = true
 courier-provider.workspace = true
-courier-render.workspace = true
 courier-search.workspace = true
 courier-security.workspace = true
 courier-storage.workspace = true

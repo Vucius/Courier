@@ -19,7 +19,11 @@ pub fn view<'a>(
                 row![
                     crate::components::action_bar::button_text("Close", Message::CloseCompose),
                     crate::components::action_bar::button_primary(
-                        if network_online { "Send" } else { "Save to Outbox" },
+                        if network_online {
+                            "Send"
+                        } else {
+                            "Save to Outbox"
+                        },
                         Message::SendDraft
                     ),
                 ]

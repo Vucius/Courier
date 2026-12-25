@@ -24,7 +24,7 @@ pub fn button_primary_with_icon<'a>(
             text(label).size(13)
         ]
         .spacing(6)
-        .align_y(iced::Alignment::Center)
+        .align_y(iced::Alignment::Center),
     )
     .height(Length::Fixed(30.0))
     .padding([6, 10])
@@ -49,12 +49,9 @@ pub fn button_toolbar_with_icon<'a>(
     message: Message,
 ) -> Element<'a, Message> {
     button(
-        iced::widget::row![
-            icon.view_styled(14.0, icon_color),
-            text(label).size(13)
-        ]
-        .spacing(6)
-        .align_y(iced::Alignment::Center)
+        iced::widget::row![icon.view_styled(14.0, icon_color), text(label).size(13)]
+            .spacing(6)
+            .align_y(iced::Alignment::Center),
     )
     .height(Length::Fixed(30.0))
     .padding([6, 10])
@@ -79,12 +76,9 @@ pub fn button_text_with_icon<'a>(
     message: Message,
 ) -> Element<'a, Message> {
     button(
-        iced::widget::row![
-            icon.view_styled(14.0, icon_color),
-            text(label).size(13)
-        ]
-        .spacing(6)
-        .align_y(iced::Alignment::Center)
+        iced::widget::row![icon.view_styled(14.0, icon_color), text(label).size(13)]
+            .spacing(6)
+            .align_y(iced::Alignment::Center),
     )
     .height(Length::Fixed(30.0))
     .padding([6, 10])
@@ -92,4 +86,3 @@ pub fn button_text_with_icon<'a>(
     .on_press(message)
     .into()
 }
-

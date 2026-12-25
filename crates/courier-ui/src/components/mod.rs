@@ -10,4 +10,3 @@ pub mod notice;
 pub mod search;
 pub mod status_bar;
 pub mod surface;
-

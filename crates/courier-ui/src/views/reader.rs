@@ -775,13 +775,10 @@ fn image_label<'a>(
         }
         ImageSource::LocalPath(value) => {
             if std::path::Path::new(value).exists() {
-                container(
-                    iced::widget::image(value)
-                        .content_fit(iced::ContentFit::Contain),
-                )
-                .width(Length::Fill)
-                .padding(8)
-                .into()
+                container(iced::widget::image(value).content_fit(iced::ContentFit::Contain))
+                    .width(Length::Fill)
+                    .padding(8)
+                    .into()
             } else {
                 crate::components::attachment::chip(value, "image")
             }
@@ -817,13 +814,10 @@ fn inline_image_attachment<'a>(
 
 fn inline_image_attachment_view<'a>(attachment: &'a AttachmentSummary) -> Element<'a, Message> {
     if let Some(path) = &attachment.blob_path {
-        return container(
-            iced::widget::image(path)
-                .content_fit(iced::ContentFit::Contain),
-        )
-        .width(Length::Fill)
-        .padding(8)
-        .into();
+        return container(iced::widget::image(path).content_fit(iced::ContentFit::Contain))
+            .width(Length::Fill)
+            .padding(8)
+            .into();
     }
 
     let mut actions = row![
@@ -846,7 +840,9 @@ fn inline_image_attachment_view<'a>(attachment: &'a AttachmentSummary) -> Elemen
     container(
         row![
             crate::components::attachment::image_placeholder(&attachment.filename),
-            text("inline image not downloaded").size(12).color(crate::theme::TEXT_MUTED),
+            text("inline image not downloaded")
+                .size(12)
+                .color(crate::theme::TEXT_MUTED),
             iced::widget::horizontal_space(),
             actions,
         ]

@@ -335,7 +335,11 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if let Some(body) = app.selected_body.as_ref() {
                 let reply_to = body.from.clone();
                 let subject = reply_subject(&body.subject);
-                let text_body = format!("\n\n{} wrote:\n> {}", body.from, body.body.replace('\n', "\n> "));
+                let text_body = format!(
+                    "\n\n{} wrote:\n> {}",
+                    body.from,
+                    body.body.replace('\n', "\n> ")
+                );
                 app.view_mode = ViewMode::Compose;
                 app.inline_reply_open = false;
                 app.context_thread = None;
@@ -356,7 +360,13 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 } else {
                     format!("Fwd: {}", body.subject)
                 };
-                let text_body = format!("\n\n---------- Forwarded message ---------\nFrom: {}\nTo: {}\nSubject: {}\n\n{}", body.from, body.to.join(", "), body.subject, body.body);
+                let text_body = format!(
+                    "\n\n---------- Forwarded message ---------\nFrom: {}\nTo: {}\nSubject: {}\n\n{}",
+                    body.from,
+                    body.to.join(", "),
+                    body.subject,
+                    body.body
+                );
                 app.view_mode = ViewMode::Compose;
                 app.inline_reply_open = false;
                 app.context_thread = None;
@@ -1833,7 +1843,9 @@ fn global_banners_view(app: &App) -> Element<'_, Message> {
         banner_row = banner_row.push(
             row![
                 Icon::Send.view_styled(16.0, crate::theme::ACCENT),
-                text("Sending message...").size(13).color(crate::theme::TEXT),
+                text("Sending message...")
+                    .size(13)
+                    .color(crate::theme::TEXT),
                 crate::components::action_bar::button_text(
                     "Undo",
                     Message::CancelSend(item.draft_id.clone()),
@@ -2328,15 +2340,15 @@ fn enabled_account_ids(app: &App) -> Vec<AccountId> {
 }
 
 fn active_account_id(app: &App) -> AccountId {
-    if let Some(mb_id) = &app.selected_mailbox_id {
-        if let Some(mb) = app.mailboxes.iter().find(|m| &m.id == mb_id) {
-            return mb.account_id.clone();
-        }
+    if let Some(mb_id) = &app.selected_mailbox_id
+        && let Some(mb) = app.mailboxes.iter().find(|m| &m.id == mb_id)
+    {
+        return mb.account_id.clone();
     }
-    if let Some(thread_id) = &app.selected_thread {
-        if let Some(thread) = app.threads.iter().find(|t| &t.id == thread_id) {
-            return thread.account_id.clone();
-        }
+    if let Some(thread_id) = &app.selected_thread
+        && let Some(thread) = app.threads.iter().find(|t| &t.id == thread_id)
+    {
+        return thread.account_id.clone();
     }
     if let Some(acc) = app.accounts.iter().find(|a| a.enabled) {
         return acc.id.clone();

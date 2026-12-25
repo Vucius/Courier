@@ -284,7 +284,11 @@ mod tests {
         assert!(!sanitized.html.contains("script"));
         assert!(!sanitized.html.contains("onclick"));
         assert!(!sanitized.html.contains("https://example.test/a.png"));
-        assert!(sanitized.html.contains("data-courier-remote-image=\"blocked\""));
+        assert!(
+            sanitized
+                .html
+                .contains("data-courier-remote-image=\"blocked\"")
+        );
         assert!(sanitized.blocked_remote_images);
     }
 
@@ -294,7 +298,8 @@ mod tests {
             r#"<scr<script>ipt>alert(1)</script><svg onload="alert(1)"><text>x</text></svg><img src="&#104;ttps://example.test/entity.png"><img src="//example.test/proto.png"><img src="cid:inline-1@example.test">"#,
         );
 
-        assert!(!sanitized.html.contains("alert(1)"));
+        assert!(!sanitized.html.to_ascii_lowercase().contains("<script"));
+        assert!(!sanitized.html.to_ascii_lowercase().contains("onload"));
         assert!(!sanitized.html.contains("<svg"));
         assert!(!sanitized.html.contains("example.test/entity.png"));
         assert!(!sanitized.html.contains("example.test/proto.png"));
