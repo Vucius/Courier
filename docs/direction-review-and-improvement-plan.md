@@ -81,8 +81,8 @@
 - [x] **统一 TLS 栈**：消除 IMAP（`async-native-tls`）与 SMTP（`rustls`）双栈混用，优先将 IMAP 侧也切换至 `rustls`（搭配 `rustls-native-certs` + `webpki-roots` 兼容系统/企业根证书与公共 CA）。
 
 ### P1：搜索与主流邮箱协议闭环
-- [ ] **CJK 搜索升级（零依赖方案）**：
-  - 直接采用 SQLite 内置 FTS5 `tokenize='trigram'`，并在 `courier-search` 中对 `< 3` 字符查询做 `LIKE` 降级（补写数据库迁移与重建索引逻辑）；
+- [x] **CJK 搜索升级（零依赖方案）**：
+  - 直接采用 SQLite 内置 FTS5 `tokenize='trigram'`，并在 `courier-search` / `courier-storage` 中对 `< 3` 字符查询做 `LIKE` 降级（已补写数据库迁移、自动检测旧表重建索引逻辑与单元测试）；
   - 不引入 `lindera-sqlite` 或 `Tantivy` 等重型分词/索引依赖，坚守单二进制轻量与单 SQLite 存储边界。
 - [ ] **按桌面客户端真实使用优先级打磨协议适配器**：
   1. **Generic IMAP/SMTP（第一优先级）**：完善 IMAP 增量同步（`UIDVALIDITY` / `HIGHESTMODSEQ` / `EXPUNGE` / `IDLE`）与 `BODYSTRUCTURE` 按需拉取附件；

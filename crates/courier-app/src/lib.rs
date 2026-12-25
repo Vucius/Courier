@@ -371,7 +371,7 @@ impl EngineRuntime {
                 let results = if query.trim().is_empty() {
                     storage.list_threads_for_mailbox(mailbox_id.as_ref())
                 } else {
-                    storage.search_threads_for_mailbox(&query, mailbox_id.as_ref())
+                    search.query_in_mailbox(&query, mailbox_id.as_ref()).await
                 };
 
                 match results {

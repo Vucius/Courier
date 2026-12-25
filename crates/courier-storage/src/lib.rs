@@ -11,7 +11,7 @@ use courier_proto::{
     IdentityId, IdentitySummary, MailboxId, MailboxRole, MailboxSummary, MessageBody, MessageId,
     ProviderKind, SendQueueItem, TaskId, ThreadId, ThreadSummary,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 use serde_json::json;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -40,6 +40,32 @@ pub struct MigrationReport {
     pub db_path: PathBuf,
     pub sql_migrations: Vec<String>,
     pub compatibility_steps: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchQueryPlan {
+    pub fts_terms: Vec<String>,
+    pub short_terms: Vec<String>,
+}
+
+impl SearchQueryPlan {
+    pub fn is_empty(&self) -> bool {
+        self.fts_terms.is_empty() && self.short_terms.is_empty()
+    }
+
+    pub fn fts_match_query(&self) -> Option<String> {
+        if self.fts_terms.is_empty() {
+            return None;
+        }
+
+        Some(
+            self.fts_terms
+                .iter()
+                .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,7 +121,7 @@ impl Storage {
 
     pub fn initialize_with_report(&self) -> Result<MigrationReport> {
         let db_path = self.db_path();
-        let connection = rusqlite::Connection::open(&db_path)?;
+        let mut connection = rusqlite::Connection::open(&db_path)?;
         connection.execute_batch(include_str!("../../../migrations/001_init.sql"))?;
         connection.execute_batch(include_str!("../../../migrations/002_search.sql"))?;
         let mut compatibility_steps = Vec::new();
@@ -104,6 +130,9 @@ impl Storage {
         }
         compatibility_steps.extend(ensure_attachment_metadata_columns(&connection)?);
         compatibility_steps.extend(ensure_tasks_retry_columns(&connection)?);
+        if ensure_fts5_trigram_index(&mut connection)? {
+            compatibility_steps.push("message_search_fts.trigram_rebuild".to_string());
+        }
 
         let report = MigrationReport {
             db_path,
@@ -842,6 +871,14 @@ impl Storage {
         }
     }
 
+    pub fn rebuild_search_index(&self) -> Result<usize> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let indexed = rebuild_search_index_tx(&transaction)?;
+        transaction.commit()?;
+        Ok(indexed)
+    }
+
     pub fn search_threads(&self, query: &str) -> Result<Vec<ThreadSummary>> {
         self.search_threads_for_mailbox(query, None)
     }
@@ -851,25 +888,17 @@ impl Storage {
         query: &str,
         mailbox_id: Option<&MailboxId>,
     ) -> Result<Vec<ThreadSummary>> {
-        let query = build_fts_query(query);
-        if query.is_empty() {
+        let plan = plan_search_query(query);
+        if plan.is_empty() {
             return self.list_threads_for_mailbox(mailbox_id);
         }
 
+        let (sql, bind_params) = build_search_sql(&plan, mailbox_id);
         let connection = self.connection()?;
-        match mailbox_id {
-            Some(mailbox_id) => {
-                let mut statement = connection.prepare(SEARCH_FOR_MAILBOX_QUERY)?;
-                let rows =
-                    statement.query_map(params![&query, &mailbox_id.0], thread_summary_from_row)?;
-                collect_rows(rows)
-            }
-            None => {
-                let mut statement = connection.prepare(SEARCH_FOR_INBOX_QUERY)?;
-                let rows = statement.query_map(params![&query], thread_summary_from_row)?;
-                collect_rows(rows)
-            }
-        }
+        let mut statement = connection.prepare(&sql)?;
+        let rows =
+            statement.query_map(params_from_iter(bind_params.iter()), thread_summary_from_row)?;
+        collect_rows(rows)
     }
 
     pub fn load_message_for_thread(&self, thread_id: &ThreadId) -> Result<Option<MessageBody>> {
@@ -1915,7 +1944,7 @@ WHERE m.id IS NOT NULL
 ORDER BY t.last_message_ts DESC
 "#;
 
-const SEARCH_FOR_INBOX_QUERY: &str = r#"
+const SEARCH_SELECT_PROJECTION: &str = r#"
 SELECT DISTINCT
     t.id,
     t.account_id,
@@ -1926,42 +1955,7 @@ SELECT DISTINCT
     t.last_message_ts,
     CASE WHEN COALESCE(m.has_attachments, 0) > 0 THEN 1 ELSE 0 END,
     CASE WHEN (COALESCE(m.flags, 0) & 8) != 0 THEN 1 ELSE 0 END,
-    COALESCE(m."to", '')
-FROM message_search_fts fts
-JOIN messages m ON m.id = fts.message_id
-JOIN threads t ON t.id = m.thread_id
-JOIN accounts a ON a.id = t.account_id
-JOIN message_mailboxes mm ON mm.message_id = m.id
-JOIN mailboxes mb ON mb.id = mm.mailbox_id
-WHERE message_search_fts MATCH ?1
-  AND mb.role = 'inbox'
-  AND (m.flags & 4) = 0
-  AND a.enabled = 1
-ORDER BY t.last_message_ts DESC
-"#;
-
-const SEARCH_FOR_MAILBOX_QUERY: &str = r#"
-SELECT DISTINCT
-    t.id,
-    t.account_id,
-    t.subject,
-    COALESCE(m."from", ''),
-    COALESCE(m.snippet, ''),
-    CASE WHEN t.unread_count > 0 THEN 1 ELSE 0 END,
-    t.last_message_ts,
-    CASE WHEN COALESCE(m.has_attachments, 0) > 0 THEN 1 ELSE 0 END,
-    CASE WHEN (COALESCE(m.flags, 0) & 8) != 0 THEN 1 ELSE 0 END,
-    COALESCE(m."to", '')
-FROM message_search_fts fts
-JOIN messages m ON m.id = fts.message_id
-JOIN threads t ON t.id = m.thread_id
-JOIN accounts a ON a.id = t.account_id
-JOIN message_mailboxes mm ON mm.message_id = m.id
-WHERE message_search_fts MATCH ?1
-  AND mm.mailbox_id = ?2
-  AND a.enabled = 1
-ORDER BY t.last_message_ts DESC
-"#;
+    COALESCE(m."to", '')"#;
 
 const PENDING_OPS_QUERY: &str = r#"
 SELECT id, account_id, op_type, payload, status, retry_count, last_error
@@ -2378,20 +2372,176 @@ fn enabled_account_ids(connection: &Connection) -> Result<HashSet<String>> {
     Ok(account_ids)
 }
 
-fn build_fts_query(query: &str) -> String {
-    query
-        .split_whitespace()
-        .filter_map(|token| {
-            let token = token
-                .trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '@' && ch != '.');
-            if token.is_empty() {
-                None
-            } else {
-                Some(format!("\"{}\"", token.replace('"', "\"\"")))
+fn ensure_fts5_trigram_index(connection: &mut Connection) -> Result<bool> {
+    let current_ddl: Option<String> = connection
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'message_search_fts'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    if current_ddl
+        .as_deref()
+        .is_some_and(|sql| sql.to_ascii_lowercase().contains("trigram"))
+    {
+        return Ok(false);
+    }
+
+    let transaction = connection.transaction()?;
+    transaction.execute_batch("DROP TABLE IF EXISTS message_search_fts;")?;
+    transaction.execute_batch(include_str!("../../../migrations/002_search.sql"))?;
+    let indexed = rebuild_search_index_tx(&transaction)?;
+    transaction.commit()?;
+
+    tracing::info!(
+        indexed_messages = indexed,
+        "rebuilt message_search_fts with FTS5 trigram tokenizer"
+    );
+    Ok(true)
+}
+
+fn rebuild_search_index_tx(transaction: &Transaction<'_>) -> Result<usize> {
+    transaction.execute("DELETE FROM message_search_fts", [])?;
+    let inserted = transaction.execute(
+        r#"
+        INSERT INTO message_search_fts (
+            message_id, account_id, mailbox_id, subject, from_text, to_text, snippet, body
+        )
+        SELECT
+            m.id,
+            m.account_id,
+            COALESCE(
+                (
+                    SELECT mm.mailbox_id
+                    FROM message_mailboxes mm
+                    WHERE mm.message_id = m.id
+                    ORDER BY mm.mailbox_id
+                    LIMIT 1
+                ),
+                ''
+            ),
+            COALESCE(m.subject, ''),
+            COALESCE(m."from", ''),
+            COALESCE(m."to", ''),
+            COALESCE(m.snippet, ''),
+            COALESCE(b.body, '')
+        FROM messages m
+        LEFT JOIN message_bodies b ON b.message_id = m.id
+        "#,
+        [],
+    )?;
+    Ok(inserted)
+}
+
+pub fn plan_search_query(query: &str) -> SearchQueryPlan {
+    let mut fts_terms = Vec::new();
+    let mut short_terms = Vec::new();
+
+    for raw_token in query.split_whitespace() {
+        let token = raw_token.trim_matches(|ch: char| {
+            !ch.is_alphanumeric() && !matches!(ch, '@' | '.' | '_' | '-' | '+')
+        });
+        if token.is_empty() {
+            continue;
+        }
+
+        if token.chars().count() >= 3 {
+            fts_terms.push(token.to_string());
+        } else {
+            short_terms.push(token.to_string());
+        }
+    }
+
+    SearchQueryPlan {
+        fts_terms,
+        short_terms,
+    }
+}
+
+fn build_search_sql(plan: &SearchQueryPlan, mailbox_id: Option<&MailboxId>) -> (String, Vec<String>) {
+    let mut sql = String::from(SEARCH_SELECT_PROJECTION);
+    let mut bind_params = Vec::new();
+
+    if let Some(fts_query) = plan.fts_match_query() {
+        sql.push_str(
+            "
+FROM message_search_fts fts
+JOIN messages m ON m.id = fts.message_id
+LEFT JOIN message_bodies b ON b.message_id = m.id
+JOIN threads t ON t.id = m.thread_id
+JOIN accounts a ON a.id = t.account_id
+JOIN message_mailboxes mm ON mm.message_id = m.id",
+        );
+        if mailbox_id.is_none() {
+            sql.push_str("
+JOIN mailboxes mb ON mb.id = mm.mailbox_id");
+        }
+        bind_params.push(fts_query);
+        sql.push_str("
+WHERE message_search_fts MATCH ?1");
+    } else {
+        sql.push_str(
+            "
+FROM messages m
+LEFT JOIN message_bodies b ON b.message_id = m.id
+JOIN threads t ON t.id = m.thread_id
+JOIN accounts a ON a.id = t.account_id
+JOIN message_mailboxes mm ON mm.message_id = m.id",
+        );
+        if mailbox_id.is_none() {
+            sql.push_str("
+JOIN mailboxes mb ON mb.id = mm.mailbox_id");
+        }
+        sql.push_str("
+WHERE 1 = 1");
+    }
+
+    match mailbox_id {
+        Some(mailbox_id) => {
+            bind_params.push(mailbox_id.0.clone());
+            let idx = bind_params.len();
+            sql.push_str(&format!("
+  AND mm.mailbox_id = ?{idx}"));
+        }
+        None => {
+            sql.push_str("
+  AND mb.role = 'inbox'
+  AND (m.flags & 4) = 0");
+        }
+    }
+
+    sql.push_str("
+  AND a.enabled = 1");
+
+    for short_term in &plan.short_terms {
+        bind_params.push(escape_like_pattern(short_term));
+        let idx = bind_params.len();
+        sql.push_str(&format!(
+            "
+  AND (m.subject LIKE ?{idx} ESCAPE '\\' OR m.\"from\" LIKE ?{idx} ESCAPE '\\' OR m.\"to\" LIKE ?{idx} ESCAPE '\\' OR COALESCE(m.snippet, '') LIKE ?{idx} ESCAPE '\\' OR COALESCE(b.body, '') LIKE ?{idx} ESCAPE '\\')"
+        ));
+    }
+
+    sql.push_str("
+ORDER BY t.last_message_ts DESC");
+    (sql, bind_params)
+}
+
+fn escape_like_pattern(term: &str) -> String {
+    let mut escaped = String::with_capacity(term.len() + 2);
+    escaped.push('%');
+    for ch in term.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('%');
+    escaped
 }
 
 fn draft_payload(draft: &DraftMessage) -> Result<String> {
@@ -2855,6 +3005,201 @@ SGVsbG8=
                 .join("message-raw-import-example.test.eml")
                 .exists()
         );
+
+        std::fs::remove_dir_all(data_dir).expect("remove test data");
+    }
+
+    #[test]
+    fn initialize_upgrades_legacy_fts5_to_trigram_and_rebuilds_index() {
+        let data_dir = test_data_dir("fts5-trigram-upgrade");
+        let storage = Storage::open(&data_dir).expect("open storage");
+
+        {
+            let connection = Connection::open(storage.db_path()).expect("open legacy db");
+            connection
+                .execute_batch(include_str!("../../../migrations/001_init.sql"))
+                .expect("init base schema");
+            connection
+                .execute_batch(
+                    r#"
+                    CREATE VIRTUAL TABLE message_search_fts USING fts5(
+                        message_id UNINDEXED,
+                        account_id UNINDEXED,
+                        mailbox_id UNINDEXED,
+                        subject,
+                        from_text,
+                        to_text,
+                        snippet,
+                        body
+                    );
+                    INSERT INTO accounts (id, email, provider, imap_host, smtp_host, auth_type, enabled, created_at)
+                    VALUES ('account:cn', 'cn@example.test', 'generic_imap', 'imap.example.test', 'smtp.example.test', 'password', 1, 1);
+                    INSERT INTO mailboxes (id, account_id, name, role, unread_count, total_count)
+                    VALUES ('account:cn:inbox', 'account:cn', 'Inbox', 'inbox', 1, 1);
+                    INSERT INTO threads (id, account_id, subject, last_message_ts, unread_count, message_count)
+                    VALUES ('thread:cn:1', 'account:cn', '2026年财务报销单审批', 100, 1, 1);
+                    INSERT INTO messages (id, account_id, thread_id, message_id_header, "references", "from", "to", subject, snippet, timestamp, flags, has_attachments, conflict_state)
+                    VALUES ('msg:cn:1', 'account:cn', 'thread:cn:1', 'msg:cn:1', '', '财务部 <fin@example.test>', 'cn@example.test', '2026年财务报销单审批', '请核对电子发票', 100, 0, 0, 'none');
+                    INSERT INTO message_bodies (message_id, content_type, body)
+                    VALUES ('msg:cn:1', 'text/plain', '您好，附件包含差旅费电子发票，税率6%。');
+                    INSERT INTO message_mailboxes (message_id, mailbox_id, remote_uid)
+                    VALUES ('msg:cn:1', 'account:cn:inbox', NULL);
+                    INSERT INTO message_search_fts (message_id, account_id, mailbox_id, subject, from_text, to_text, snippet, body)
+                    VALUES ('msg:cn:1', 'account:cn', 'account:cn:inbox', '2026年财务报销单审批', '财务部 <fin@example.test>', 'cn@example.test', '请核对电子发票', '您好，附件包含差旅费电子发票，税率6%。');
+                    "#,
+                )
+                .expect("seed legacy unicode61 fts");
+        }
+
+        let report = storage.initialize_with_report().expect("upgrade to trigram");
+        assert!(
+            report
+                .compatibility_steps
+                .contains(&"message_search_fts.trigram_rebuild".to_string())
+        );
+
+        let second_report = storage
+            .initialize_with_report()
+            .expect("idempotent re-initialize");
+        assert!(
+            !second_report
+                .compatibility_steps
+                .contains(&"message_search_fts.trigram_rebuild".to_string())
+        );
+
+        let connection = Connection::open(storage.db_path()).expect("reopen db");
+        let ddl: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'message_search_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read fts ddl");
+        assert!(ddl.to_ascii_lowercase().contains("trigram"));
+        drop(connection);
+
+        assert_eq!(storage.search_threads("报销单").expect("trigram subject").len(), 1);
+        assert_eq!(storage.search_threads("差旅费").expect("trigram body").len(), 1);
+        assert_eq!(storage.search_threads("发票").expect("2-char fallback").len(), 1);
+        assert_eq!(storage.search_threads("税").expect("1-char fallback").len(), 1);
+        assert_eq!(storage.search_threads("发票 报销单").expect("mixed search").len(), 1);
+
+        std::fs::remove_dir_all(data_dir).expect("remove test data");
+    }
+
+    #[test]
+    fn cjk_trigram_and_short_term_like_fallback_search() {
+        let data_dir = test_data_dir("cjk-search");
+        let storage = Storage::open(&data_dir).expect("open storage");
+        storage.initialize().expect("initialize storage");
+
+        let account = AccountSummary {
+            id: AccountId("account:cjk".to_string()),
+            email: "archer@example.test".to_string(),
+            provider: ProviderKind::GenericImap,
+        };
+        let inbox = MailboxSummary {
+            id: MailboxId("account:cjk:inbox".to_string()),
+            account_id: account.id.clone(),
+            name: "Inbox".to_string(),
+            role: MailboxRole::Inbox,
+            unread_count: 2,
+        };
+        storage.upsert_account(&account).expect("upsert account");
+        storage.upsert_mailbox(&inbox).expect("upsert mailbox");
+
+        let thread_a = ThreadSummary {
+            id: ThreadId("thread:cjk:a".to_string()),
+            account_id: account.id.clone(),
+            subject: "季度产品评审会议纪要".to_string(),
+            sender: "产品团队 <pm@example.test>".to_string(),
+            snippet: "本次讨论了架构路线图与发布排期".to_string(),
+            unread: true,
+            last_message_ts: 200,
+            has_attachment: false,
+            is_starred: false,
+            to: vec!["archer@example.test".to_string()],
+        };
+        let body_a = MessageBody {
+            id: MessageId("message:cjk:a".to_string()),
+            thread_id: thread_a.id.clone(),
+            subject: thread_a.subject.clone(),
+            from: thread_a.sender.clone(),
+            to: thread_a.to.clone(),
+            content_type: "text/plain".to_string(),
+            body: "结论：零依赖中文搜索采用 SQLite FTS5 trigram，增长率 15_20%。".to_string(),
+            attachments: Vec::new(),
+        };
+
+        let thread_b = ThreadSummary {
+            id: ThreadId("thread:cjk:b".to_string()),
+            account_id: account.id.clone(),
+            subject: "差旅报销通知".to_string(),
+            sender: "财务中心 <finance@example.test>".to_string(),
+            snippet: "请提交机票与酒店电子发票".to_string(),
+            unread: false,
+            last_message_ts: 150,
+            has_attachment: true,
+            is_starred: false,
+            to: vec!["archer@example.test".to_string()],
+        };
+        let body_b = MessageBody {
+            id: MessageId("message:cjk:b".to_string()),
+            thread_id: thread_b.id.clone(),
+            subject: thread_b.subject.clone(),
+            from: thread_b.sender.clone(),
+            to: thread_b.to.clone(),
+            content_type: "text/plain".to_string(),
+            body: "报销流程将在周五截止。".to_string(),
+            attachments: Vec::new(),
+        };
+
+        storage.upsert_thread(&thread_a).expect("upsert thread a");
+        storage
+            .upsert_message(&inbox.id, &thread_a, &body_a)
+            .expect("upsert msg a");
+        storage.upsert_thread(&thread_b).expect("upsert thread b");
+        storage
+            .upsert_message(&inbox.id, &thread_b, &body_b)
+            .expect("upsert msg b");
+
+        assert_eq!(
+            plan_search_query("发票 报销流程"),
+            SearchQueryPlan {
+                fts_terms: vec!["报销流程".to_string()],
+                short_terms: vec!["发票".to_string()],
+            }
+        );
+
+        let trigram_hits = storage
+            .search_threads("中文搜索")
+            .expect("trigram body search");
+        assert_eq!(trigram_hits.len(), 1);
+        assert_eq!(trigram_hits[0].id, thread_a.id);
+
+        let two_char_hits = storage.search_threads("发票").expect("2-char LIKE search");
+        assert_eq!(two_char_hits.len(), 1);
+        assert_eq!(two_char_hits[0].id, thread_b.id);
+
+        let one_char_hits = storage
+            .search_threads("税")
+            .expect("non-matching 1-char search");
+        assert!(one_char_hits.is_empty());
+
+        let mixed_hits = storage
+            .search_threads("会议 零依赖")
+            .expect("mixed short + trigram search");
+        assert_eq!(mixed_hits.len(), 1);
+        assert_eq!(mixed_hits[0].id, thread_a.id);
+
+        let underscore_hits = storage
+            .search_threads("_")
+            .expect("escaped underscore LIKE search");
+        assert_eq!(underscore_hits.len(), 1);
+        assert_eq!(underscore_hits[0].id, thread_a.id);
+
+        let rebuilt = storage.rebuild_search_index().expect("rebuild index");
+        assert_eq!(rebuilt, 2);
 
         std::fs::remove_dir_all(data_dir).expect("remove test data");
     }
