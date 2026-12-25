@@ -14,8 +14,8 @@ The SQLite database file is `courier.db`.
 ## Current Schema
 
 - `001_init.sql`: base accounts, mailboxes, messages, attachments, identities, labels, tasks, and operation queue.
-- `002_search.sql`: FTS search table and mailbox-scoped query support.
-- Runtime compatibility gates currently add missing `accounts.enabled`, `attachments.content_id`, `attachments.inline`, `tasks.retry_count`, and `tasks.last_error` columns for older databases.
+- `002_search.sql`: FTS5 `trigram` full-text search table (`message_search_fts`) and mailbox-scoped query support (paired with `< 3`-character `LIKE` fallback in storage/search).
+- Runtime compatibility gates currently add missing `accounts.enabled`, `attachments.content_id`, `attachments.inline`, `tasks.retry_count`, and `tasks.last_error` columns for older databases, and automatically detect/rebuild legacy non-`trigram` `message_search_fts` tables via the `message_search_fts.trigram_rebuild` step inside a transaction.
 - `Storage::initialize_with_report` is the executable migration runner used by the app runtime. It applies SQL migrations, runs compatibility gates, and returns the migration names plus any ad-hoc compatibility columns added during startup.
 
 ## Upgrade Checklist
