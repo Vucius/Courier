@@ -1018,6 +1018,50 @@ impl Storage {
         collect_rows(rows)
     }
 
+    pub fn list_mailbox_message_ids(&self, mailbox_id: &MailboxId) -> Result<Vec<MessageId>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT message_id FROM message_mailboxes WHERE mailbox_id = ?1 ORDER BY message_id",
+        )?;
+        let rows = statement.query_map(params![mailbox_id.0], |row| Ok(MessageId(row.get(0)?)))?;
+        collect_rows(rows)
+    }
+
+    pub fn apply_remote_read_flag(&self, message_id: &MessageId, read: bool) -> Result<bool> {
+        let connection = self.connection()?;
+        let current: Option<(i64, Option<String>)> = connection
+            .query_row(
+                "SELECT flags, conflict_state FROM messages WHERE id = ?1",
+                params![message_id.0],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let Some((flags, conflict_state)) = current else {
+            return Ok(false);
+        };
+
+        if conflict_state.as_deref() == Some("local_pending") {
+            drop(connection);
+            self.mark_message_conflicted(message_id)?;
+            return Ok(false);
+        }
+
+        let currently_read = (flags & 1) != 0;
+        if currently_read == read {
+            return Ok(false);
+        }
+
+        let updated_flags = if read { flags | 1 } else { flags & !1 };
+        connection.execute(
+            "UPDATE messages SET flags = ?2 WHERE id = ?1",
+            params![message_id.0, updated_flags],
+        )?;
+        drop(connection);
+        self.recount_threads()?;
+        Ok(true)
+    }
+
     pub fn apply_remote_delete(
         &self,
         mailbox_id: &MailboxId,
@@ -1757,7 +1801,7 @@ impl Storage {
         Ok(Connection::open(self.db_path())?)
     }
 
-    fn recount_threads(&self) -> Result<()> {
+    pub fn recount_threads(&self) -> Result<()> {
         let connection = self.connection()?;
         connection.execute_batch(
             r#"

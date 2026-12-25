@@ -1,5 +1,8 @@
 #![allow(clippy::manual_async_fn)]
 
+mod imap;
+mod tls;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::Future;
@@ -8,7 +11,6 @@ use std::time::Duration;
 
 use async_imap::types::NameAttribute;
 use courier_domain::SyncCursor;
-use courier_mime::{BodyKind, parse_rfc822};
 use courier_proto::{
     AccountConfig, AttachmentId, AuthType, CredentialKind, CredentialRef, MailboxId, MailboxRole,
     MessageId, ProviderKind, ThreadId,
@@ -23,6 +25,13 @@ use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub use imap::ImapIdleOutcome;
+use imap::{
+    apply_imap_ops, fetch_imap_attachment, fetch_imap_delta, list_imap_mailboxes,
+    open_tls_imap_session, wait_for_imap_mailbox_change,
+};
+use tls::connect_rustls_stream;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -57,12 +66,20 @@ pub struct RemoteMailbox {
     pub role: MailboxRole,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteFlagUpdate {
+    pub message_id: MessageId,
+    pub read: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct RemoteDelta {
     pub cursor: SyncCursor,
     pub messages: Vec<RemoteMessage>,
     pub deleted_messages: Vec<MessageId>,
     pub moved_messages: Vec<RemoteMove>,
+    pub flag_updates: Vec<RemoteFlagUpdate>,
+    pub present_uids: Option<(u32, Vec<u32>)>,
 }
 
 impl RemoteDelta {
@@ -72,6 +89,8 @@ impl RemoteDelta {
             messages: Vec::new(),
             deleted_messages: Vec::new(),
             moved_messages: Vec::new(),
+            flag_updates: Vec::new(),
+            present_uids: None,
         }
     }
 
@@ -519,6 +538,48 @@ impl ConfiguredRemote {
                 imap: endpoint_not_applicable("JMAP", remote.plan.jmap_endpoint.as_ref()),
                 smtp: endpoint_not_applicable("SMTP", remote.plan.smtp_endpoint.as_ref()),
             },
+        }
+    }
+
+    pub async fn wait_for_imap_mailbox_change(
+        &self,
+        mailbox_name: &str,
+        timeout: Duration,
+    ) -> Result<ImapIdleOutcome> {
+        match self {
+            ConfiguredRemote::ImapSmtp(remote) => {
+                wait_for_imap_mailbox_change(
+                    remote.account.clone(),
+                    remote.plan.clone(),
+                    remote.secret_resolver.clone(),
+                    mailbox_name,
+                    timeout,
+                )
+                .await
+            }
+            ConfiguredRemote::Gmail(remote) => {
+                wait_for_imap_mailbox_change(
+                    remote.account.clone(),
+                    remote.plan.clone(),
+                    remote.secret_resolver.clone(),
+                    mailbox_name,
+                    timeout,
+                )
+                .await
+            }
+            ConfiguredRemote::Outlook(remote) => {
+                wait_for_imap_mailbox_change(
+                    remote.account.clone(),
+                    remote.plan.clone(),
+                    remote.secret_resolver.clone(),
+                    mailbox_name,
+                    timeout,
+                )
+                .await
+            }
+            ConfiguredRemote::LocalNoop(_) | ConfiguredRemote::Jmap(_) => {
+                Ok(ImapIdleOutcome::Unsupported)
+            }
         }
     }
 }
@@ -1092,160 +1153,12 @@ fn unix_timestamp() -> i64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ImapAuthSecret {
+pub(crate) enum ImapAuthSecret {
     Password(String),
     OAuthAccessToken(String),
 }
 
-struct Xoauth2Authenticator {
-    user: String,
-    access_token: String,
-}
-
-impl async_imap::Authenticator for &Xoauth2Authenticator {
-    type Response = String;
-
-    fn process(&mut self, _challenge: &[u8]) -> Self::Response {
-        format!(
-            "user={}\x01auth=Bearer {}\x01\x01",
-            self.user, self.access_token
-        )
-    }
-}
-
-type TlsImapSession = async_imap::Session<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
-
-fn shared_rustls_connector() -> tokio_rustls::TlsConnector {
-    static TLS_CONFIG: std::sync::OnceLock<Arc<tokio_rustls::rustls::ClientConfig>> =
-        std::sync::OnceLock::new();
-
-    let config = TLS_CONFIG.get_or_init(|| {
-        let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
-        let native_certs = rustls_native_certs::load_native_certs();
-        for error in native_certs.errors {
-            tracing::debug!(
-                error = %error,
-                "failed to load native root certificate entry"
-            );
-        }
-        let (valid_native, invalid_native) =
-            root_store.add_parsable_certificates(native_certs.certs);
-        tracing::debug!(
-            valid_native,
-            invalid_native,
-            "loaded platform root certificates into rustls store"
-        );
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-        let client_config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("ring supports default TLS 1.2 and 1.3 protocol versions")
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        Arc::new(client_config)
-    });
-
-    tokio_rustls::TlsConnector::from(Arc::clone(config))
-}
-
-fn parse_tls_server_name(
-    host: &str,
-) -> std::result::Result<tokio_rustls::rustls::pki_types::ServerName<'static>, String> {
-    let normalized = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_string();
-    tokio_rustls::rustls::pki_types::ServerName::try_from(normalized)
-        .map_err(|error| format!("invalid TLS server name '{host}': {error}"))
-}
-
-async fn connect_rustls_stream(
-    host: &str,
-    tcp: tokio::net::TcpStream,
-) -> std::result::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
-    let server_name = parse_tls_server_name(host)?;
-    shared_rustls_connector()
-        .connect(server_name, tcp)
-        .await
-        .map_err(|error| error.to_string())
-}
-
-async fn open_tls_imap_session(
-    account: &AccountConfig,
-    plan: &ProtocolConnectionPlan,
-    secret_resolver: Option<&CredentialSecretResolver>,
-) -> Result<TlsImapSession> {
-    let endpoint = plan
-        .imap_endpoint
-        .as_ref()
-        .ok_or(Error::MissingEndpoint("imap"))?;
-    let auth_secret = resolve_imap_auth_secret(account, plan, secret_resolver)?;
-
-    let client = match endpoint.security {
-        TransportSecurity::Tls => {
-            let tcp = tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port))
-                .await
-                .map_err(|error| Error::Imap(error.to_string()))?;
-            let tls = connect_rustls_stream(endpoint.host.as_str(), tcp)
-                .await
-                .map_err(Error::Imap)?;
-            let mut client = async_imap::Client::new(tls);
-            client
-                .read_response()
-                .await
-                .map_err(|error| Error::Imap(error.to_string()))?
-                .ok_or_else(|| Error::Imap("imap server closed before greeting".to_string()))?;
-            client
-        }
-        TransportSecurity::StartTls => {
-            let tcp = tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port))
-                .await
-                .map_err(|error| Error::Imap(error.to_string()))?;
-            let mut plain_client = async_imap::Client::new(tcp);
-            plain_client
-                .read_response()
-                .await
-                .map_err(|error| Error::Imap(error.to_string()))?
-                .ok_or_else(|| Error::Imap("imap server closed before greeting".to_string()))?;
-            plain_client
-                .run_command_and_check_ok("STARTTLS", None)
-                .await
-                .map_err(|error| Error::Imap(error.to_string()))?;
-            let tcp = plain_client.into_inner();
-            let tls = connect_rustls_stream(endpoint.host.as_str(), tcp)
-                .await
-                .map_err(Error::Imap)?;
-            async_imap::Client::new(tls)
-        }
-        TransportSecurity::Plain => {
-            return Err(Error::NotImplemented(
-                "imap plain transport without STARTTLS",
-            ));
-        }
-    };
-
-    match auth_secret {
-        ImapAuthSecret::Password(password) => client
-            .login(&account.email, password)
-            .await
-            .map_err(|(error, _)| Error::Imap(error.to_string())),
-        ImapAuthSecret::OAuthAccessToken(access_token) => {
-            let auth = Xoauth2Authenticator {
-                user: account.email.clone(),
-                access_token,
-            };
-            client
-                .authenticate("XOAUTH2", &auth)
-                .await
-                .map_err(|(error, _)| Error::Imap(error.to_string()))
-        }
-    }
-}
-
-fn resolve_imap_auth_secret(
+pub(crate) fn resolve_imap_auth_secret(
     account: &AccountConfig,
     plan: &ProtocolConnectionPlan,
     secret_resolver: Option<&CredentialSecretResolver>,
@@ -1280,345 +1193,7 @@ fn resolve_imap_auth_secret(
     }
 }
 
-async fn list_imap_mailboxes(
-    account: AccountConfig,
-    plan: ProtocolConnectionPlan,
-    secret_resolver: Option<CredentialSecretResolver>,
-) -> Result<Vec<RemoteMailbox>> {
-    let mut session = open_tls_imap_session(&account, &plan, secret_resolver.as_ref()).await?;
-    let names = session
-        .list(None, Some("*"))
-        .await
-        .map_err(|error| Error::Imap(error.to_string()))?
-        .try_collect::<Vec<_>>()
-        .await
-        .map_err(|error| Error::Imap(error.to_string()))?;
-    let _ = session.logout().await;
-
-    Ok(names
-        .into_iter()
-        .filter(|name| {
-            !name
-                .attributes()
-                .iter()
-                .any(|attribute| matches!(attribute, NameAttribute::NoSelect))
-        })
-        .map(|name| {
-            let remote_name = name.name().to_string();
-            let role = remote_mailbox_role(&remote_name, name.attributes());
-            RemoteMailbox {
-                id: remote_mailbox_id(&account.id.0, &remote_name),
-                name: remote_name,
-                role,
-            }
-        })
-        .collect())
-}
-
-async fn fetch_imap_delta(
-    account: AccountConfig,
-    plan: ProtocolConnectionPlan,
-    secret_resolver: Option<CredentialSecretResolver>,
-    mailbox: MailboxId,
-    cursor: SyncCursor,
-) -> Result<RemoteDelta> {
-    let mut session = open_tls_imap_session(&account, &plan, secret_resolver.as_ref()).await?;
-    let remote_mailbox = remote_mailbox_name(&account, &mailbox.0);
-    let selected = session
-        .select(&remote_mailbox)
-        .await
-        .map_err(|error| Error::Imap(error.to_string()))?;
-    let uid_validity = selected.uid_validity.unwrap_or_default();
-    let uid_next = selected
-        .uid_next
-        .unwrap_or(cursor.last_uid.saturating_add(1));
-    let max_uid = uid_next.saturating_sub(1);
-    let start_uid = if cursor.uid_validity == uid_validity {
-        cursor.last_uid.saturating_add(1)
-    } else {
-        1
-    };
-
-    if start_uid == 0 || start_uid > max_uid {
-        let _ = session.logout().await;
-        return Ok(RemoteDelta::empty(SyncCursor {
-            uid_validity,
-            last_uid: max_uid.max(cursor.last_uid),
-            highest_modseq: selected.highest_modseq.or(cursor.highest_modseq),
-        }));
-    }
-
-    let uid_set = format!("{start_uid}:{max_uid}");
-    let fetches = session
-        .uid_fetch(uid_set, "(UID FLAGS INTERNALDATE RFC822)")
-        .await
-        .map_err(|error| Error::Imap(error.to_string()))?
-        .try_collect::<Vec<_>>()
-        .await
-        .map_err(|error| Error::Imap(error.to_string()))?;
-    let _ = session.logout().await;
-
-    let mut messages = Vec::new();
-    let mut last_uid = cursor.last_uid;
-    let mut highest_modseq = selected.highest_modseq.or(cursor.highest_modseq);
-
-    for fetch in fetches {
-        let uid = fetch
-            .uid
-            .ok_or_else(|| Error::InvalidRemoteMessage("fetch result missing UID".to_string()))?;
-        last_uid = last_uid.max(uid);
-        highest_modseq = match (highest_modseq, fetch.modseq) {
-            (Some(current), Some(next)) => Some(current.max(next)),
-            (None, Some(next)) => Some(next),
-            (current, None) => current,
-        };
-
-        let raw = fetch.body().ok_or_else(|| {
-            Error::InvalidRemoteMessage("fetch result missing RFC822".to_string())
-        })?;
-        let raw_message = raw.to_vec();
-        let parsed =
-            parse_rfc822(raw).map_err(|error| Error::InvalidRemoteMessage(error.to_string()))?;
-        let message_id = MessageId(format!("imap:{}:{}:{}", account.id.0, uid_validity, uid));
-        let thread_id = ThreadId(format!(
-            "thread:imap:{}:{}",
-            account.id.0,
-            sanitize_remote_id(
-                parsed
-                    .headers
-                    .message_id
-                    .as_deref()
-                    .unwrap_or(message_id.0.as_str())
-            )
-        ));
-        let body = parsed.body.content;
-        let snippet = snippet_from_body(&body);
-        let content_type = match parsed.body.kind {
-            BodyKind::Html => "text/html",
-            BodyKind::PlainText => "text/plain",
-        }
-        .to_string();
-        let read = fetch
-            .flags()
-            .any(|flag| matches!(flag, async_imap::types::Flag::Seen));
-
-        let attachments = parsed
-            .attachments
-            .into_iter()
-            .map(|att| RemoteAttachment {
-                id: att.id,
-                filename: att.filename,
-                mime_type: att.mime_type,
-                size: att.size,
-                content_id: att.content_id,
-                inline: att.inline,
-            })
-            .collect();
-
-        messages.push(RemoteMessage {
-            id: message_id,
-            thread_id,
-            subject: parsed.headers.subject,
-            from: parsed.headers.from,
-            to: parsed.headers.to,
-            snippet,
-            body,
-            content_type,
-            timestamp: unix_timestamp(),
-            read,
-            raw: Some(raw_message),
-            attachments,
-        });
-    }
-
-    Ok(RemoteDelta {
-        cursor: SyncCursor {
-            uid_validity,
-            last_uid: last_uid.max(max_uid),
-            highest_modseq,
-        },
-        messages,
-        deleted_messages: Vec::new(),
-        moved_messages: Vec::new(),
-    })
-}
-
-async fn apply_imap_ops(
-    account: AccountConfig,
-    plan: ProtocolConnectionPlan,
-    secret_resolver: Option<CredentialSecretResolver>,
-    ops: Vec<RemoteOp>,
-) -> Result<()> {
-    if ops.is_empty() {
-        return Ok(());
-    }
-
-    let mut session = open_tls_imap_session(&account, &plan, secret_resolver.as_ref()).await?;
-    session
-        .select("INBOX")
-        .await
-        .map_err(|error| Error::Imap(error.to_string()))?;
-
-    for op in ops {
-        match op {
-            RemoteOp::MarkRead { message_id, read } => {
-                let uid = imap_uid_from_message_id(&message_id)?;
-                let query = if read {
-                    "+FLAGS.SILENT (\\Seen)"
-                } else {
-                    "-FLAGS.SILENT (\\Seen)"
-                };
-                session
-                    .uid_store(uid.to_string(), query)
-                    .await
-                    .map_err(|error| Error::Imap(error.to_string()))?
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .map_err(|error| Error::Imap(error.to_string()))?;
-            }
-            RemoteOp::Move {
-                message_id,
-                mailbox_id,
-            } => {
-                let uid = imap_uid_from_message_id(&message_id)?;
-                let target = remote_mailbox_name(&account, &mailbox_id);
-                if let Err(error) = session.uid_mv(uid.to_string(), &target).await {
-                    tracing::warn!(
-                        uid,
-                        target = %target,
-                        error = %error,
-                        "imap UID MOVE failed; falling back to UID COPY plus delete"
-                    );
-                    session
-                        .uid_copy(uid.to_string(), &target)
-                        .await
-                        .map_err(|error| Error::Imap(error.to_string()))?;
-                    mark_imap_uid_deleted(&mut session, uid).await?;
-                }
-            }
-            RemoteOp::Delete { message_id } => {
-                let uid = imap_uid_from_message_id(&message_id)?;
-                mark_imap_uid_deleted(&mut session, uid).await?;
-            }
-        }
-    }
-
-    let _ = session.logout().await;
-    Ok(())
-}
-
-async fn fetch_imap_attachment(
-    account: AccountConfig,
-    plan: ProtocolConnectionPlan,
-    secret_resolver: Option<CredentialSecretResolver>,
-    request: AttachmentFetchRequest,
-) -> Result<AttachmentFetchResult> {
-    let message_ref = imap_message_ref_from_message_id(&request.message_id.0)?;
-    let mut session = open_tls_imap_session(&account, &plan, secret_resolver.as_ref()).await?;
-    let mailboxes = session
-        .list(None, Some("*"))
-        .await
-        .map_err(|error| Error::Imap(error.to_string()))?
-        .try_collect::<Vec<_>>()
-        .await
-        .map_err(|error| Error::Imap(error.to_string()))?;
-
-    for mailbox in mailboxes {
-        let remote_name = mailbox.name().to_string();
-        let selected = match session.select(&remote_name).await {
-            Ok(selected) => selected,
-            Err(error) => {
-                tracing::debug!(
-                    mailbox = %remote_name,
-                    error = %error,
-                    "imap attachment fetch skipped unselectable mailbox"
-                );
-                continue;
-            }
-        };
-        if selected.uid_validity.unwrap_or_default() != message_ref.uid_validity {
-            continue;
-        }
-
-        let fetches = session
-            .uid_fetch(message_ref.uid.to_string(), "(RFC822)")
-            .await
-            .map_err(|error| Error::Imap(error.to_string()))?
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(|error| Error::Imap(error.to_string()))?;
-
-        for fetch in fetches {
-            let Some(raw) = fetch.body() else {
-                continue;
-            };
-            let parsed = parse_rfc822(raw)
-                .map_err(|error| Error::InvalidRemoteMessage(error.to_string()))?;
-            if let Some(attachment) = parsed.attachments.into_iter().find(|attachment| {
-                attachment_matches_request(
-                    &request.message_id,
-                    &request.attachment_id,
-                    &request.filename,
-                    request.expected_size,
-                    &attachment.id,
-                    &attachment.filename,
-                    attachment.size,
-                )
-            }) {
-                let _ = session.logout().await;
-                return Ok(AttachmentFetchResult {
-                    attachment_id: request.attachment_id,
-                    bytes: attachment.data,
-                });
-            }
-        }
-    }
-
-    let _ = session.logout().await;
-    Err(Error::InvalidRemoteMessage(format!(
-        "attachment {} was not found in remote message {}",
-        request.attachment_id.0, request.message_id.0
-    )))
-}
-
-async fn mark_imap_uid_deleted(session: &mut TlsImapSession, uid: u32) -> Result<()> {
-    session
-        .uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)")
-        .await
-        .map_err(|error| Error::Imap(error.to_string()))?
-        .try_collect::<Vec<_>>()
-        .await
-        .map_err(|error| Error::Imap(error.to_string()))?;
-
-    let uid_expunge = async {
-        session
-            .uid_expunge(uid.to_string())
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        Ok::<(), async_imap::error::Error>(())
-    }
-    .await;
-
-    if let Err(error) = uid_expunge {
-        tracing::warn!(
-            uid,
-            error = %error,
-            "imap UID EXPUNGE failed; falling back to EXPUNGE for selected mailbox"
-        );
-        session
-            .expunge()
-            .await
-            .map_err(|error| Error::Imap(error.to_string()))?
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(|error| Error::Imap(error.to_string()))?;
-    }
-
-    Ok(())
-}
-
-fn imap_uid_from_message_id(message_id: &str) -> Result<u32> {
+pub(crate) fn imap_uid_from_message_id(message_id: &str) -> Result<u32> {
     message_id
         .rsplit(':')
         .next()
@@ -2010,6 +1585,8 @@ async fn fetch_jmap_delta(
         messages,
         deleted_messages: Vec::new(),
         moved_messages: Vec::new(),
+        flag_updates: Vec::new(),
+        present_uids: None,
     })
 }
 
@@ -2997,12 +2574,155 @@ mod tests {
 
     #[test]
     fn rustls_connector_initializes_and_parses_server_names() {
-        let _connector = shared_rustls_connector();
-        assert!(parse_tls_server_name("imap.example.test").is_ok());
-        assert!(parse_tls_server_name("imap.example.test.").is_ok());
-        assert!(parse_tls_server_name("127.0.0.1").is_ok());
-        assert!(parse_tls_server_name("[::1]").is_ok());
-        assert!(parse_tls_server_name("").is_err());
+        let _connector = tls::shared_rustls_connector();
+        assert!(tls::parse_tls_server_name("imap.example.test").is_ok());
+        assert!(tls::parse_tls_server_name("imap.example.test.").is_ok());
+        assert!(tls::parse_tls_server_name("127.0.0.1").is_ok());
+        assert!(tls::parse_tls_server_name("[::1]").is_ok());
+        assert!(tls::parse_tls_server_name("").is_err());
+    }
+
+    #[test]
+    fn imap_windowed_uid_selection_and_sequence_formatting() {
+        let all_uids: Vec<u32> = (1..=250).collect();
+        let initial = SyncCursor::default();
+        let initial_selected = imap::select_uids_to_fetch(&all_uids, &initial, 7, 100);
+        assert_eq!(initial_selected.len(), 100);
+        assert_eq!(initial_selected.first(), Some(&151));
+        assert_eq!(initial_selected.last(), Some(&250));
+
+        let incremental = SyncCursor {
+            uid_validity: 7,
+            last_uid: 245,
+            highest_modseq: None,
+        };
+        let next_selected = imap::select_uids_to_fetch(&all_uids, &incremental, 7, 100);
+        assert_eq!(next_selected, vec![246, 247, 248, 249, 250]);
+
+        assert_eq!(
+            imap::format_uid_sequence_set(&[1, 2, 3, 5, 8, 9, 10, 12]),
+            "1:3,5,8:10,12"
+        );
+    }
+
+    #[test]
+    fn imap_threading_and_timestamp_prefer_rfc5322_references_and_internal_date() {
+        let root_headers = courier_mime::ParsedHeaders {
+            subject: "Q1 Plan".to_string(),
+            from: "a@example.test".to_string(),
+            to: vec!["b@example.test".to_string()],
+            message_id: Some("root-msg@example.test".to_string()),
+            in_reply_to: None,
+            references: Vec::new(),
+            date: None,
+            timestamp: Some(1_700_000_100),
+        };
+        let reply_headers = courier_mime::ParsedHeaders {
+            subject: "Re: Q1 Plan".to_string(),
+            from: "b@example.test".to_string(),
+            to: vec!["a@example.test".to_string()],
+            message_id: Some("reply-2@example.test".to_string()),
+            in_reply_to: Some("reply-1@example.test".to_string()),
+            references: vec![
+                "root-msg@example.test".to_string(),
+                "reply-1@example.test".to_string(),
+            ],
+            date: None,
+            timestamp: Some(1_700_000_200),
+        };
+
+        let root_thread = imap::derive_imap_thread_id("acc1", &root_headers, "imap:acc1:1:1");
+        let reply_thread = imap::derive_imap_thread_id("acc1", &reply_headers, "imap:acc1:1:2");
+        assert_eq!(root_thread, reply_thread);
+
+        assert_eq!(
+            imap::extract_message_timestamp(Some(1_700_000_500), Some(1_700_000_200)),
+            1_700_000_500
+        );
+        assert_eq!(
+            imap::extract_message_timestamp(None, Some(1_700_000_200)),
+            1_700_000_200
+        );
+    }
+
+    #[test]
+    fn bodystructure_locates_nested_attachment_part_section() {
+        use async_imap::imap_proto::types::{
+            BodyContentCommon, BodyContentSinglePart, BodyStructure, ContentDisposition,
+            ContentEncoding, ContentType,
+        };
+        use std::borrow::Cow;
+
+        let structure = BodyStructure::Multipart {
+            common: BodyContentCommon {
+                ty: ContentType {
+                    ty: Cow::Borrowed("multipart"),
+                    subtype: Cow::Borrowed("mixed"),
+                    params: None,
+                },
+                disposition: None,
+                language: None,
+                location: None,
+            },
+            bodies: vec![
+                BodyStructure::Text {
+                    common: BodyContentCommon {
+                        ty: ContentType {
+                            ty: Cow::Borrowed("text"),
+                            subtype: Cow::Borrowed("plain"),
+                            params: None,
+                        },
+                        disposition: None,
+                        language: None,
+                        location: None,
+                    },
+                    other: BodyContentSinglePart {
+                        id: None,
+                        md5: None,
+                        description: None,
+                        transfer_encoding: ContentEncoding::SevenBit,
+                        octets: 42,
+                    },
+                    lines: 2,
+                    extension: None,
+                },
+                BodyStructure::Basic {
+                    common: BodyContentCommon {
+                        ty: ContentType {
+                            ty: Cow::Borrowed("application"),
+                            subtype: Cow::Borrowed("pdf"),
+                            params: Some(vec![(
+                                Cow::Borrowed("name"),
+                                Cow::Borrowed("invoice.pdf"),
+                            )]),
+                        },
+                        disposition: Some(ContentDisposition {
+                            ty: Cow::Borrowed("attachment"),
+                            params: Some(vec![(
+                                Cow::Borrowed("filename"),
+                                Cow::Borrowed("invoice.pdf"),
+                            )]),
+                        }),
+                        language: None,
+                        location: None,
+                    },
+                    other: BodyContentSinglePart {
+                        id: None,
+                        md5: None,
+                        description: None,
+                        transfer_encoding: ContentEncoding::Base64,
+                        octets: 1200,
+                    },
+                    extension: None,
+                },
+            ],
+            extension: None,
+        };
+
+        let matched = imap::find_matching_bodystructure_part(&structure, "invoice.pdf", 900)
+            .expect("matching pdf part");
+        assert_eq!(matched.section_spec(), "2");
+        assert_eq!(matched.transfer_encoding, "base64");
     }
 
     fn account_config(provider: ProviderKind) -> AccountConfig {
