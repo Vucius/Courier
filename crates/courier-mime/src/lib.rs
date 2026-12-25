@@ -48,7 +48,10 @@ pub struct ParsedHeaders {
     pub from: String,
     pub to: Vec<String>,
     pub message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
     pub date: Option<String>,
+    pub timestamp: Option<i64>,
 }
 
 pub fn parse_rfc822(raw: &[u8]) -> Result<ParsedMessage> {
@@ -132,6 +135,28 @@ pub fn choose_display_body(plain: Option<String>, html: Option<String>) -> Parse
     }
 }
 
+pub fn decode_transfer_encoding(raw: &[u8], transfer_encoding: &str) -> Vec<u8> {
+    let encoding = transfer_encoding.trim();
+    if encoding.is_empty()
+        || encoding.eq_ignore_ascii_case("7bit")
+        || encoding.eq_ignore_ascii_case("8bit")
+        || encoding.eq_ignore_ascii_case("binary")
+    {
+        return raw.to_vec();
+    }
+
+    let mut synthetic = Vec::with_capacity(encoding.len() + raw.len() + 32);
+    synthetic.extend_from_slice(b"Content-Transfer-Encoding: ");
+    synthetic.extend_from_slice(encoding.as_bytes());
+    synthetic.extend_from_slice(b"\r\n\r\n");
+    synthetic.extend_from_slice(raw);
+
+    MessageParser::new()
+        .parse(&synthetic)
+        .map(|message| message.root_part().decoded().into_owned())
+        .unwrap_or_else(|| raw.to_vec())
+}
+
 fn extract_headers(root: &mail_parser::MessageRef<'_>) -> ParsedHeaders {
     let subject = root.subject().unwrap_or_default().to_string();
 
@@ -166,8 +191,25 @@ fn extract_headers(root: &mail_parser::MessageRef<'_>) -> ParsedHeaders {
         .map(|value| value.trim().trim_matches(['<', '>']).to_string())
         .filter(|value| !value.is_empty());
 
-    let date = root
-        .date()
+    let in_reply_to = root.in_reply_to().and_then(|list| {
+        list.iter()
+            .map(|value| value.trim().trim_matches(['<', '>']).to_string())
+            .find(|value| !value.is_empty())
+    });
+
+    let references = root
+        .references()
+        .map(|list| {
+            list.iter()
+                .map(|value| value.trim().trim_matches(['<', '>']).to_string())
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let parsed_date = root.date();
+    let timestamp = parsed_date.map(|dt| dt.to_timestamp());
+    let date = parsed_date
         .map(|dt| dt.to_rfc822())
         .or_else(|| raw_header_fallback(root, HeaderName::Date));
 
@@ -176,7 +218,10 @@ fn extract_headers(root: &mail_parser::MessageRef<'_>) -> ParsedHeaders {
         from,
         to,
         message_id,
+        in_reply_to,
+        references,
         date,
+        timestamp,
     }
 }
 
@@ -445,5 +490,42 @@ Inner content
         assert_eq!(parsed.attachments.len(), 1);
         assert_eq!(parsed.attachments[0].mime_type, "message/rfc822");
         assert_eq!(parsed.attachments[0].filename, "Quarterly update.eml");
+    }
+
+    #[test]
+    fn extracts_threading_headers_timestamp_and_decodes_parts() {
+        let raw = b"From: alice@example.test\r\n\
+            Date: Fri, 25 Dec 2026 09:00:00 +0000\r\n\
+            Message-ID: <reply-2@example.test>\r\n\
+            In-Reply-To: <reply-1@example.test>\r\n\
+            References: <root@example.test> <reply-1@example.test>\r\n\
+            Subject: Re: Roadmap\r\n\r\n\
+            Sounds good.\r\n";
+
+        let parsed = parse_rfc822(raw).expect("parse threading headers");
+
+        assert_eq!(
+            parsed.headers.message_id.as_deref(),
+            Some("reply-2@example.test")
+        );
+        assert_eq!(
+            parsed.headers.in_reply_to.as_deref(),
+            Some("reply-1@example.test")
+        );
+        assert_eq!(
+            parsed.headers.references,
+            vec![
+                "root@example.test".to_string(),
+                "reply-1@example.test".to_string()
+            ]
+        );
+        assert_eq!(parsed.headers.timestamp, Some(1_798_189_200));
+
+        assert_eq!(decode_transfer_encoding(b"JVBERg==", "base64"), b"%PDF");
+        assert_eq!(
+            decode_transfer_encoding(b"Hello=2C=20world=21", "quoted-printable"),
+            b"Hello, world!"
+        );
+        assert_eq!(decode_transfer_encoding(b"raw-bytes", "8bit"), b"raw-bytes");
     }
 }

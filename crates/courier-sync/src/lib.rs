@@ -1,5 +1,7 @@
 #![allow(clippy::manual_async_fn)]
 
+use std::collections::HashSet;
+
 use courier_adapter::{
     MailRemote, NoopRemote, OutgoingMessage, RemoteAttachment, RemoteDelta, RemoteMailbox,
     RemoteMessage, RemoteOp,
@@ -325,6 +327,29 @@ where
             );
         }
 
+        if !previous_cursor.validity_changed(delta.cursor.uid_validity)
+            && previous_cursor.last_uid > 0
+            && let Some((uid_validity, present_uids)) = &delta.present_uids
+        {
+            let present_set: HashSet<u32> = present_uids.iter().copied().collect();
+            let prefix = format!("imap:{}:{}:", account_id.0, uid_validity);
+            for local_id in self.storage.list_mailbox_message_ids(mailbox_id)? {
+                if let Some(uid) = local_id
+                    .0
+                    .strip_prefix(&prefix)
+                    .and_then(|value| value.parse::<u32>().ok())
+                    && uid <= previous_cursor.last_uid
+                    && !present_set.contains(&uid)
+                {
+                    if self.storage.apply_remote_delete(mailbox_id, &local_id)? {
+                        report.deleted_messages += 1;
+                    } else {
+                        report.conflicts += 1;
+                    }
+                }
+            }
+        }
+
         for message_id in &delta.deleted_messages {
             if self.storage.apply_remote_delete(mailbox_id, message_id)? {
                 report.deleted_messages += 1;
@@ -345,6 +370,15 @@ where
             }
         }
 
+        for flag_update in &delta.flag_updates {
+            if self
+                .storage
+                .apply_remote_read_flag(&flag_update.message_id, flag_update.read)?
+            {
+                report.flag_updates += 1;
+            }
+        }
+
         let mut message_ids = Vec::with_capacity(delta.new_message_count());
 
         for message in delta.messages {
@@ -352,6 +386,10 @@ where
             if self.persist_remote_message(account_id, mailbox_id, message)? {
                 message_ids.push(message_id);
             }
+        }
+
+        if !message_ids.is_empty() {
+            self.storage.recount_threads()?;
         }
 
         self.storage
@@ -430,6 +468,7 @@ struct DeltaPersistReport {
     message_ids: Vec<MessageId>,
     deleted_messages: usize,
     moved_messages: usize,
+    flag_updates: usize,
     uidvalidity_reset: bool,
     conflicts: usize,
 }
@@ -439,6 +478,7 @@ impl DeltaPersistReport {
         !self.message_ids.is_empty()
             || self.deleted_messages > 0
             || self.moved_messages > 0
+            || self.flag_updates > 0
             || self.uidvalidity_reset
             || self.conflicts > 0
     }
@@ -710,6 +750,8 @@ mod tests {
             }],
             deleted_messages: Vec::new(),
             moved_messages: Vec::new(),
+            flag_updates: Vec::new(),
+            present_uids: None,
         });
         let scheduler = SyncScheduler::with_remote(storage.clone(), remote);
         let report = scheduler
@@ -913,6 +955,8 @@ mod tests {
             }],
             deleted_messages: Vec::new(),
             moved_messages: Vec::new(),
+            flag_updates: Vec::new(),
+            present_uids: None,
         });
         let scheduler = SyncScheduler::with_remote(storage.clone(), remote);
         let report = scheduler
@@ -1043,6 +1087,105 @@ mod tests {
                 assert_eq!(retry_count, scheduler.retry_policy().max_retries);
             }
         }
+
+        std::fs::remove_dir_all(data_dir).expect("remove test data");
+    }
+
+    #[tokio::test]
+    async fn sync_now_reconciles_expunged_uids_and_remote_read_flags() {
+        let data_dir = test_data_dir("expunge-and-flags");
+        let storage = Storage::open(&data_dir).expect("open storage");
+        storage.initialize().expect("initialize storage");
+
+        let account = AccountSummary {
+            id: AccountId("acc:imap".to_string()),
+            email: "imap@example.test".to_string(),
+            provider: ProviderKind::GenericImap,
+        };
+        let mailbox = MailboxSummary {
+            id: MailboxId("acc:imap:inbox".to_string()),
+            account_id: account.id.clone(),
+            name: "Inbox".to_string(),
+            role: MailboxRole::Inbox,
+            unread_count: 2,
+        };
+        storage.upsert_account(&account).expect("upsert account");
+        storage.upsert_mailbox(&mailbox).expect("upsert mailbox");
+        storage
+            .update_mailbox_sync_cursor(
+                &mailbox.id,
+                &SyncCursor {
+                    uid_validity: 7,
+                    last_uid: 20,
+                    highest_modseq: Some(100),
+                },
+            )
+            .expect("seed cursor");
+
+        let kept_id = MessageId("imap:acc:imap:7:10".to_string());
+        let expunged_id = MessageId("imap:acc:imap:7:15".to_string());
+
+        for (msg_id, thread_id, subject) in [
+            (&kept_id, "thread:kept", "Kept message"),
+            (&expunged_id, "thread:expunged", "Expunged message"),
+        ] {
+            let thread = ThreadSummary {
+                id: ThreadId(thread_id.to_string()),
+                account_id: account.id.clone(),
+                subject: subject.to_string(),
+                sender: "sender@example.test".to_string(),
+                snippet: "Body".to_string(),
+                unread: true,
+                last_message_ts: 100,
+                has_attachment: false,
+                is_starred: false,
+                to: vec!["imap@example.test".to_string()],
+            };
+            let body = MessageBody {
+                id: msg_id.clone(),
+                thread_id: thread.id.clone(),
+                subject: subject.to_string(),
+                from: "sender@example.test".to_string(),
+                to: vec!["imap@example.test".to_string()],
+                content_type: "text/plain".to_string(),
+                body: "Body".to_string(),
+                attachments: Vec::new(),
+            };
+            storage.upsert_thread(&thread).expect("upsert thread");
+            storage
+                .upsert_message(&mailbox.id, &thread, &body)
+                .expect("upsert message");
+        }
+
+        let remote = NoopRemote::with_delta(RemoteDelta {
+            cursor: SyncCursor {
+                uid_validity: 7,
+                last_uid: 20,
+                highest_modseq: Some(105),
+            },
+            messages: Vec::new(),
+            deleted_messages: Vec::new(),
+            moved_messages: Vec::new(),
+            flag_updates: vec![courier_adapter::RemoteFlagUpdate {
+                message_id: kept_id.clone(),
+                read: true,
+            }],
+            present_uids: Some((7, vec![10])),
+        });
+
+        let scheduler = SyncScheduler::with_remote(storage.clone(), remote);
+        let report = scheduler
+            .sync_now(account.id.clone())
+            .await
+            .expect("sync expunge and flags");
+
+        assert_eq!(report.remote_deleted, 1);
+        let threads = storage
+            .list_threads_for_mailbox(Some(&mailbox.id))
+            .expect("list inbox threads");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id.0, "thread:kept");
+        assert!(!threads[0].unread);
 
         std::fs::remove_dir_all(data_dir).expect("remove test data");
     }

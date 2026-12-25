@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use courier_adapter::{
     AccountConnectionCheck, AttachmentFetchRequest, ConfiguredRemote, CredentialSecretResolver,
-    MailRemote,
+    ImapIdleOutcome, MailRemote,
 };
 use courier_credential::{
     CredentialStore, OsCredentialStore, account_credential_refs, credential_ref,
@@ -22,7 +22,7 @@ use courier_provider::oauth2_client_config;
 use courier_search::SearchIndex;
 use courier_security::classify_attachment;
 use courier_storage::Storage;
-use courier_sync::SyncScheduler;
+use courier_sync::{SyncReport, SyncScheduler};
 use oauth2::{
     AuthUrl, AuthorizationCode, ClientId, CsrfToken, EndpointNotSet, EndpointSet,
     PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken, Scope, TokenResponse, TokenUrl,
@@ -70,6 +70,8 @@ impl EngineHandle {
 pub fn spawn_engine(config: EngineConfig) -> (EngineHandle, JoinHandle<Result<()>>) {
     let (command_tx, command_rx) = mpsc::channel(128);
     let (event_tx, _) = broadcast::channel(256);
+    let (sync_result_tx, sync_result_rx) = mpsc::channel(64);
+    let (idle_wakeup_tx, idle_wakeup_rx) = mpsc::channel(64);
     let handle = EngineHandle {
         command_tx: command_tx.clone(),
         event_tx: event_tx.clone(),
@@ -80,6 +82,12 @@ pub fn spawn_engine(config: EngineConfig) -> (EngineHandle, JoinHandle<Result<()
         event_tx,
         command_tx: command_tx.clone(),
         command_rx,
+        sync_result_tx,
+        sync_result_rx,
+        idle_wakeup_tx,
+        idle_wakeup_rx,
+        in_flight_syncs: HashSet::new(),
+        idle_watchers: HashMap::new(),
         notifications: NotificationPolicy::default(),
         attachment_transfers: HashMap::new(),
         pending_oauth2: HashMap::new(),
@@ -96,11 +104,22 @@ pub struct DraftService;
 pub struct AccountService;
 pub struct AttachmentService;
 
+struct SyncCompletion {
+    account_id: AccountId,
+    result: std::result::Result<SyncReport, String>,
+}
+
 struct EngineRuntime {
     config: EngineConfig,
     event_tx: broadcast::Sender<EngineEvent>,
     command_tx: mpsc::Sender<EngineCommand>,
     command_rx: mpsc::Receiver<EngineCommand>,
+    sync_result_tx: mpsc::Sender<SyncCompletion>,
+    sync_result_rx: mpsc::Receiver<SyncCompletion>,
+    idle_wakeup_tx: mpsc::Sender<AccountId>,
+    idle_wakeup_rx: mpsc::Receiver<AccountId>,
+    in_flight_syncs: HashSet<AccountId>,
+    idle_watchers: HashMap<AccountId, JoinHandle<()>>,
     notifications: NotificationPolicy,
     attachment_transfers: HashMap<String, AttachmentTransfer>,
     pending_oauth2: HashMap<String, PendingOAuth2>,
@@ -235,6 +254,7 @@ impl EngineRuntime {
         let _ = self.event_tx.send(EngineEvent::Ready);
         self.publish_notification_policy();
         self.publish_snapshot(&storage);
+        self.reconcile_idle_watchers(&storage);
 
         loop {
             tokio::select! {
@@ -244,17 +264,25 @@ impl EngineRuntime {
                     };
                     self.handle_command(command, &storage, &search).await;
                 }
+                Some(completion) = self.sync_result_rx.recv() => {
+                    self.handle_sync_completed(&storage, completion);
+                }
+                Some(account_id) = self.idle_wakeup_rx.recv() => {
+                    if self.network_online {
+                        self.spawn_account_sync(&storage, account_id);
+                    }
+                }
                 _ = send_queue_tick.tick() => {
                     self.run_due_send_queue(&storage).await;
                 }
                 _ = sync_tick.tick() => {
-                    if self.network_online {
-                        let accounts_res = storage.list_accounts();
-                        if let Ok(accounts) = accounts_res {
-                            for account in accounts {
-                                if account.enabled && account.id.0 != "local-demo" {
-                                    self.handle_command(EngineCommand::SyncNow(account.id), &storage, &search).await;
-                                }
+                    self.reconcile_idle_watchers(&storage);
+                    if self.network_online
+                        && let Ok(accounts) = storage.list_accounts()
+                    {
+                        for account in accounts {
+                            if account.enabled && account.id.0 != "local-demo" {
+                                self.spawn_account_sync(&storage, account.id);
                             }
                         }
                     }
@@ -262,7 +290,202 @@ impl EngineRuntime {
             }
         }
 
+        for (_, handle) in self.idle_watchers.drain() {
+            handle.abort();
+        }
+
         Ok(())
+    }
+
+    fn spawn_account_sync(&mut self, storage: &Storage, account_id: AccountId) {
+        if !self.network_online {
+            self.publish_network_paused("Sync skipped because Courier is offline");
+            let _ = self.event_tx.send(EngineEvent::Error(
+                "Network is offline; sync is paused".to_string(),
+            ));
+            return;
+        }
+
+        if !self.in_flight_syncs.insert(account_id.clone()) {
+            tracing::debug!(
+                account_id = %account_id.0,
+                "skipping duplicate sync while previous sync is still in flight"
+            );
+            return;
+        }
+
+        let _ = self.event_tx.send(EngineEvent::SyncProgress {
+            account_id: account_id.clone(),
+            progress: 0.25,
+        });
+
+        let storage_clone = storage.clone();
+        let sync_result_tx = self.sync_result_tx.clone();
+        tokio::spawn(async move {
+            if let Err(error) =
+                refresh_oauth2_if_needed_for_storage(&storage_clone, &account_id).await
+            {
+                tracing::warn!(
+                    account_id = %account_id.0,
+                    error = %error,
+                    "oauth2 token refresh failed before sync"
+                );
+            }
+
+            let result = match scheduler_for_account(&storage_clone, &account_id) {
+                Ok(sync) => sync
+                    .sync_now(account_id.clone())
+                    .await
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error),
+            };
+
+            let _ = sync_result_tx
+                .send(SyncCompletion { account_id, result })
+                .await;
+        });
+    }
+
+    fn handle_sync_completed(&mut self, storage: &Storage, completion: SyncCompletion) {
+        let account_id = completion.account_id;
+        self.in_flight_syncs.remove(&account_id);
+
+        match completion.result {
+            Ok(report) => {
+                tracing::info!(
+                    account_id = %report.account_id.0,
+                    pending_ops = report.pending_ops,
+                    applied_ops = report.applied_ops,
+                    remote_messages = report.remote_messages,
+                    remote_deleted = report.remote_deleted,
+                    "sync queue flushed"
+                );
+                self.publish_snapshot(storage);
+                self.publish_conflicts(storage);
+                for update in report.mailbox_updates {
+                    let _ = self.event_tx.send(EngineEvent::NewMessages {
+                        mailbox_id: update.mailbox_id.clone(),
+                        messages: update.message_ids.clone(),
+                    });
+                    if !update.message_ids.is_empty() {
+                        self.publish_notification(DesktopNotification {
+                            id: format!("new-mail:{}:{}", update.mailbox_id.0, unix_timestamp()),
+                            kind: NotificationKind::NewMail,
+                            title: "New mail".to_string(),
+                            body: format!("{} new message(s) arrived", update.message_ids.len()),
+                            account_id: Some(account_id.clone()),
+                            message_ids: update.message_ids,
+                            created_at: unix_timestamp(),
+                        });
+                    }
+                }
+                let _ = self.event_tx.send(EngineEvent::SyncProgress {
+                    account_id,
+                    progress: 1.0,
+                });
+            }
+            Err(error) => {
+                let message = sync_error_message(&error);
+                self.publish_notification(DesktopNotification {
+                    id: format!("sync-error:{}", unix_timestamp()),
+                    kind: NotificationKind::Error,
+                    title: "Sync failed".to_string(),
+                    body: message.clone(),
+                    account_id: Some(account_id),
+                    message_ids: Vec::new(),
+                    created_at: unix_timestamp(),
+                });
+                let _ = self
+                    .event_tx
+                    .send(EngineEvent::Error(format!("Sync failed: {message}")));
+            }
+        }
+    }
+
+    fn reconcile_idle_watchers(&mut self, storage: &Storage) {
+        if !self.network_online {
+            for (_, handle) in self.idle_watchers.drain() {
+                handle.abort();
+            }
+            return;
+        }
+
+        let Ok(accounts) = storage.list_accounts() else {
+            return;
+        };
+
+        let active_imap_accounts: HashSet<AccountId> = accounts
+            .into_iter()
+            .filter(|account| {
+                account.enabled
+                    && account.id.0 != "local-demo"
+                    && matches!(
+                        account.provider,
+                        ProviderKind::GenericImap | ProviderKind::Gmail | ProviderKind::Outlook
+                    )
+            })
+            .map(|account| account.id)
+            .collect();
+
+        self.idle_watchers.retain(|account_id, handle| {
+            let keep = active_imap_accounts.contains(account_id) && !handle.is_finished();
+            if !keep {
+                handle.abort();
+            }
+            keep
+        });
+
+        for account_id in active_imap_accounts {
+            if self.idle_watchers.contains_key(&account_id) {
+                continue;
+            }
+            let storage_clone = storage.clone();
+            let wakeup_tx = self.idle_wakeup_tx.clone();
+            let watched_account = account_id.clone();
+            let handle = tokio::spawn(async move {
+                let mut backoff_secs = 5u64;
+                loop {
+                    let remote = match remote_for_account(&storage_clone, &watched_account) {
+                        Ok(remote) => remote,
+                        Err(_) => break,
+                    };
+
+                    match remote
+                        .wait_for_imap_mailbox_change("INBOX", Duration::from_secs(10 * 60))
+                        .await
+                    {
+                        Ok(ImapIdleOutcome::Changed) => {
+                            backoff_secs = 5;
+                            if wakeup_tx.send(watched_account.clone()).await.is_err() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        Ok(ImapIdleOutcome::Timeout) => {
+                            backoff_secs = 5;
+                        }
+                        Ok(ImapIdleOutcome::Unsupported) => {
+                            tracing::info!(
+                                account_id = %watched_account.0,
+                                "imap server does not support IDLE; using periodic polling"
+                            );
+                            break;
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                account_id = %watched_account.0,
+                                error = %error,
+                                backoff_secs,
+                                "imap IDLE session ended; retrying after backoff"
+                            );
+                            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                            backoff_secs = (backoff_secs.saturating_mul(2)).min(60);
+                        }
+                    }
+                }
+            });
+            self.idle_watchers.insert(account_id, handle);
+        }
     }
 
     async fn handle_command(
@@ -273,99 +496,8 @@ impl EngineRuntime {
     ) {
         match command {
             EngineCommand::SyncNow(account_id) => {
-                if !self.network_online {
-                    self.publish_network_paused("Sync skipped because Courier is offline");
-                    let _ = self.event_tx.send(EngineEvent::Error(
-                        "Network is offline; sync is paused".to_string(),
-                    ));
-                    return;
-                }
-
-                let _ = self.event_tx.send(EngineEvent::SyncProgress {
-                    account_id: account_id.clone(),
-                    progress: 0.25,
-                });
-
-                if let Err(error) = self.refresh_oauth2_if_needed(storage, &account_id).await {
-                    tracing::warn!(
-                        account_id = %account_id.0,
-                        error = %error,
-                        "oauth2 token refresh failed before sync"
-                    );
-                }
-
-                let sync = match scheduler_for_account(storage, &account_id) {
-                    Ok(sync) => sync,
-                    Err(error) => {
-                        self.publish_notification(DesktopNotification {
-                            id: format!("sync-error:{}", unix_timestamp()),
-                            kind: NotificationKind::Error,
-                            title: "Sync failed".to_string(),
-                            body: error,
-                            account_id: Some(account_id),
-                            message_ids: Vec::new(),
-                            created_at: unix_timestamp(),
-                        });
-                        return;
-                    }
-                };
-
-                match sync.sync_now(account_id.clone()).await {
-                    Ok(report) => {
-                        tracing::info!(
-                            account_id = %report.account_id.0,
-                            pending_ops = report.pending_ops,
-                            applied_ops = report.applied_ops,
-                            remote_messages = report.remote_messages,
-                            "sync queue flushed"
-                        );
-                        self.publish_snapshot(storage);
-                        self.publish_conflicts(storage);
-                        for update in report.mailbox_updates {
-                            let _ = self.event_tx.send(EngineEvent::NewMessages {
-                                mailbox_id: update.mailbox_id.clone(),
-                                messages: update.message_ids.clone(),
-                            });
-                            if !update.message_ids.is_empty() {
-                                self.publish_notification(DesktopNotification {
-                                    id: format!(
-                                        "new-mail:{}:{}",
-                                        update.mailbox_id.0,
-                                        unix_timestamp()
-                                    ),
-                                    kind: NotificationKind::NewMail,
-                                    title: "New mail".to_string(),
-                                    body: format!(
-                                        "{} new message(s) arrived",
-                                        update.message_ids.len()
-                                    ),
-                                    account_id: Some(account_id.clone()),
-                                    message_ids: update.message_ids,
-                                    created_at: unix_timestamp(),
-                                });
-                            }
-                        }
-                        let _ = self.event_tx.send(EngineEvent::SyncProgress {
-                            account_id,
-                            progress: 1.0,
-                        });
-                    }
-                    Err(error) => {
-                        let message = sync_error_message(&error.to_string());
-                        self.publish_notification(DesktopNotification {
-                            id: format!("sync-error:{}", unix_timestamp()),
-                            kind: NotificationKind::Error,
-                            title: "Sync failed".to_string(),
-                            body: message.clone(),
-                            account_id: Some(account_id),
-                            message_ids: Vec::new(),
-                            created_at: unix_timestamp(),
-                        });
-                        let _ = self
-                            .event_tx
-                            .send(EngineEvent::Error(format!("Sync failed: {message}")));
-                    }
-                }
+                self.reconcile_idle_watchers(storage);
+                self.spawn_account_sync(storage, account_id);
             }
             EngineCommand::ListThreads { mailbox_id, query } => {
                 let results = if query.trim().is_empty() {
@@ -488,44 +620,9 @@ impl EngineRuntime {
                         });
                     }
 
+                    self.reconcile_idle_watchers(storage);
                     if self.network_online {
-                        let _ = self.event_tx.send(EngineEvent::SyncProgress {
-                            account_id: account.id.clone(),
-                            progress: 0.05,
-                        });
-                        if let Ok(sync) = scheduler_for_account(storage, &account.id) {
-                            match sync.sync_now(account.id.clone()).await {
-                                Ok(report) => {
-                                    self.publish_snapshot(storage);
-                                    self.publish_conflicts(storage);
-                                    for update in report.mailbox_updates {
-                                        let _ = self.event_tx.send(EngineEvent::NewMessages {
-                                            mailbox_id: update.mailbox_id.clone(),
-                                            messages: update.message_ids.clone(),
-                                        });
-                                    }
-                                    let _ = self.event_tx.send(EngineEvent::SyncProgress {
-                                        account_id: account.id,
-                                        progress: 1.0,
-                                    });
-                                }
-                                Err(error) => {
-                                    let message = sync_error_message(&error.to_string());
-                                    self.publish_notification(DesktopNotification {
-                                        id: format!("sync-error:{}", unix_timestamp()),
-                                        kind: NotificationKind::Error,
-                                        title: "Sync failed".to_string(),
-                                        body: message.clone(),
-                                        account_id: Some(account.id),
-                                        message_ids: Vec::new(),
-                                        created_at: unix_timestamp(),
-                                    });
-                                    let _ = self.event_tx.send(EngineEvent::Error(format!(
-                                        "Sync failed: {message}"
-                                    )));
-                                }
-                            }
-                        }
+                        self.spawn_account_sync(storage, account.id);
                     }
                 }
                 Err(error) => {
@@ -540,6 +637,7 @@ impl EngineRuntime {
                             enabled,
                             "updated account enabled state"
                         );
+                        self.reconcile_idle_watchers(storage);
                         self.publish_snapshot(storage);
                     }
                     Err(error) => {
@@ -827,6 +925,7 @@ impl EngineRuntime {
             }
             EngineCommand::SetNetworkOnline(online) => {
                 self.network_online = online;
+                self.reconcile_idle_watchers(storage);
                 let status = NetworkStatus {
                     online,
                     reason: if online {
@@ -1283,74 +1382,6 @@ impl EngineRuntime {
         Ok(refresh_ref)
     }
 
-    async fn refresh_oauth2_if_needed(
-        &self,
-        storage: &Storage,
-        account_id: &AccountId,
-    ) -> std::result::Result<Option<courier_proto::CredentialRef>, String> {
-        let Some(account) = storage
-            .list_accounts()
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|account| account.id == *account_id)
-        else {
-            return Ok(None);
-        };
-
-        if !matches!(account.auth_type, AuthType::OAuth2) {
-            return Ok(None);
-        }
-
-        let redirect_uri = "http://127.0.0.1:48176/oauth/callback";
-        let client_id = courier_provider::oauth_providers::get_client_id(&account.provider);
-        let config = oauth2_client_config(&account.provider, client_id, redirect_uri)
-            .ok_or_else(|| "OAuth2 is not configured for this provider".to_string())?;
-        if config.token_url.is_empty() {
-            return Err("OAuth2 token URL is not configured for this provider".to_string());
-        }
-
-        let store = OsCredentialStore::new();
-        let refresh_ref = credential_ref(
-            account.id.clone(),
-            CredentialKind::OAuthRefreshToken,
-            "dev.hephaestus.courier.oauth2",
-        );
-        let Some(refresh_token) = store
-            .get_secret(&refresh_ref)
-            .map_err(|error| format!("OAuth2 refresh token lookup failed: {error}"))?
-        else {
-            return Ok(None);
-        };
-
-        let client = oauth2_client_from_config(&config)?;
-        let http_client = oauth2::reqwest::ClientBuilder::new()
-            .redirect(oauth2::reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| format!("OAuth2 HTTP client setup failed: {error}"))?;
-        let token = client
-            .exchange_refresh_token(&RefreshToken::new(refresh_token))
-            .request_async(&http_client)
-            .await
-            .map_err(|error| format!("OAuth2 token refresh failed: {error}"))?;
-
-        let access_ref = credential_ref(
-            account.id.clone(),
-            CredentialKind::OAuthAccessToken,
-            "dev.hephaestus.courier.oauth2",
-        );
-        store
-            .put_secret(&access_ref, token.access_token().secret())
-            .map_err(|error| format!("OAuth2 access token storage failed: {error}"))?;
-
-        if let Some(new_refresh_token) = token.refresh_token() {
-            store
-                .put_secret(&refresh_ref, new_refresh_token.secret())
-                .map_err(|error| format!("OAuth2 refresh token rotation failed: {error}"))?;
-        }
-
-        Ok(Some(access_ref))
-    }
-
     fn publish_conflicts(&mut self, storage: &Storage) {
         match storage.list_conflicts() {
             Ok(conflicts) => {
@@ -1449,6 +1480,73 @@ impl EngineRuntime {
             }
         }
     }
+}
+
+async fn refresh_oauth2_if_needed_for_storage(
+    storage: &Storage,
+    account_id: &AccountId,
+) -> std::result::Result<Option<courier_proto::CredentialRef>, String> {
+    let Some(account) = storage
+        .list_accounts()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|account| account.id == *account_id)
+    else {
+        return Ok(None);
+    };
+
+    if !matches!(account.auth_type, AuthType::OAuth2) {
+        return Ok(None);
+    }
+
+    let redirect_uri = "http://127.0.0.1:48176/oauth/callback";
+    let client_id = courier_provider::oauth_providers::get_client_id(&account.provider);
+    let config = oauth2_client_config(&account.provider, client_id, redirect_uri)
+        .ok_or_else(|| "OAuth2 is not configured for this provider".to_string())?;
+    if config.token_url.is_empty() {
+        return Err("OAuth2 token URL is not configured for this provider".to_string());
+    }
+
+    let store = OsCredentialStore::new();
+    let refresh_ref = credential_ref(
+        account.id.clone(),
+        CredentialKind::OAuthRefreshToken,
+        "dev.hephaestus.courier.oauth2",
+    );
+    let Some(refresh_token) = store
+        .get_secret(&refresh_ref)
+        .map_err(|error| format!("OAuth2 refresh token lookup failed: {error}"))?
+    else {
+        return Ok(None);
+    };
+
+    let client = oauth2_client_from_config(&config)?;
+    let http_client = oauth2::reqwest::ClientBuilder::new()
+        .redirect(oauth2::reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| format!("OAuth2 HTTP client setup failed: {error}"))?;
+    let token = client
+        .exchange_refresh_token(&RefreshToken::new(refresh_token))
+        .request_async(&http_client)
+        .await
+        .map_err(|error| format!("OAuth2 token refresh failed: {error}"))?;
+
+    let access_ref = credential_ref(
+        account.id.clone(),
+        CredentialKind::OAuthAccessToken,
+        "dev.hephaestus.courier.oauth2",
+    );
+    store
+        .put_secret(&access_ref, token.access_token().secret())
+        .map_err(|error| format!("OAuth2 access token storage failed: {error}"))?;
+
+    if let Some(new_refresh_token) = token.refresh_token() {
+        store
+            .put_secret(&refresh_ref, new_refresh_token.secret())
+            .map_err(|error| format!("OAuth2 refresh token rotation failed: {error}"))?;
+    }
+
+    Ok(Some(access_ref))
 }
 
 fn scheduler_for_account(
