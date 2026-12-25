@@ -1113,7 +1113,65 @@ impl async_imap::Authenticator for &Xoauth2Authenticator {
     }
 }
 
-type TlsImapSession = async_imap::Session<async_native_tls::TlsStream<tokio::net::TcpStream>>;
+type TlsImapSession = async_imap::Session<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
+
+fn shared_rustls_connector() -> tokio_rustls::TlsConnector {
+    static TLS_CONFIG: std::sync::OnceLock<Arc<tokio_rustls::rustls::ClientConfig>> =
+        std::sync::OnceLock::new();
+
+    let config = TLS_CONFIG.get_or_init(|| {
+        let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
+        let native_certs = rustls_native_certs::load_native_certs();
+        for error in native_certs.errors {
+            tracing::debug!(
+                error = %error,
+                "failed to load native root certificate entry"
+            );
+        }
+        let (valid_native, invalid_native) =
+            root_store.add_parsable_certificates(native_certs.certs);
+        tracing::debug!(
+            valid_native,
+            invalid_native,
+            "loaded platform root certificates into rustls store"
+        );
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let client_config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring supports default TLS 1.2 and 1.3 protocol versions")
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        Arc::new(client_config)
+    });
+
+    tokio_rustls::TlsConnector::from(Arc::clone(config))
+}
+
+fn parse_tls_server_name(
+    host: &str,
+) -> std::result::Result<tokio_rustls::rustls::pki_types::ServerName<'static>, String> {
+    let normalized = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_string();
+    tokio_rustls::rustls::pki_types::ServerName::try_from(normalized)
+        .map_err(|error| format!("invalid TLS server name '{host}': {error}"))
+}
+
+async fn connect_rustls_stream(
+    host: &str,
+    tcp: tokio::net::TcpStream,
+) -> std::result::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
+    let server_name = parse_tls_server_name(host)?;
+    shared_rustls_connector()
+        .connect(server_name, tcp)
+        .await
+        .map_err(|error| error.to_string())
+}
 
 async fn open_tls_imap_session(
     account: &AccountConfig,
@@ -1131,10 +1189,9 @@ async fn open_tls_imap_session(
             let tcp = tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port))
                 .await
                 .map_err(|error| Error::Imap(error.to_string()))?;
-            let tls = async_native_tls::TlsConnector::new()
-                .connect(endpoint.host.as_str(), tcp)
+            let tls = connect_rustls_stream(endpoint.host.as_str(), tcp)
                 .await
-                .map_err(|error| Error::Imap(error.to_string()))?;
+                .map_err(Error::Imap)?;
             let mut client = async_imap::Client::new(tls);
             client
                 .read_response()
@@ -1158,10 +1215,9 @@ async fn open_tls_imap_session(
                 .await
                 .map_err(|error| Error::Imap(error.to_string()))?;
             let tcp = plain_client.into_inner();
-            let tls = async_native_tls::TlsConnector::new()
-                .connect(endpoint.host.as_str(), tcp)
+            let tls = connect_rustls_stream(endpoint.host.as_str(), tcp)
                 .await
-                .map_err(|error| Error::Imap(error.to_string()))?;
+                .map_err(Error::Imap)?;
             async_imap::Client::new(tls)
         }
         TransportSecurity::Plain => {
@@ -2326,10 +2382,9 @@ async fn http_request_bytes(
             let tcp = tokio::net::TcpStream::connect((target.host.as_str(), target.port))
                 .await
                 .map_err(|error| Error::Jmap(error.to_string()))?;
-            let mut tls = async_native_tls::TlsConnector::new()
-                .connect(target.host.as_str(), tcp)
+            let mut tls = connect_rustls_stream(target.host.as_str(), tcp)
                 .await
-                .map_err(|error| Error::Jmap(error.to_string()))?;
+                .map_err(Error::Jmap)?;
             http_round_trip(&mut tls, &request).await
         }
         false => {
@@ -2366,6 +2421,10 @@ where
 {
     stream
         .write_all(request)
+        .await
+        .map_err(|error| Error::Jmap(error.to_string()))?;
+    stream
+        .flush()
         .await
         .map_err(|error| Error::Jmap(error.to_string()))?;
     stream
@@ -2927,6 +2986,16 @@ mod tests {
             plan.imap_endpoint.as_ref().expect("gmail imap").host,
             "imap.gmail.com"
         );
+    }
+
+    #[test]
+    fn rustls_connector_initializes_and_parses_server_names() {
+        let _connector = shared_rustls_connector();
+        assert!(parse_tls_server_name("imap.example.test").is_ok());
+        assert!(parse_tls_server_name("imap.example.test.").is_ok());
+        assert!(parse_tls_server_name("127.0.0.1").is_ok());
+        assert!(parse_tls_server_name("[::1]").is_ok());
+        assert!(parse_tls_server_name("").is_err());
     }
 
     fn account_config(provider: ProviderKind) -> AccountConfig {

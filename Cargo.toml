@@ -31,9 +31,9 @@ config_schema = 1
 database_schema = 3
 
 [workspace.dependencies]
+ammonia = "4.2"
 anyhow = "1"
 async-imap = { version = "0.11.2", default-features = false, features = ["runtime-tokio"] }
-async-native-tls = { version = "0.6", default-features = false, features = ["runtime-tokio"] }
 courier-adapter = { path = "crates/courier-adapter" }
 courier-app = { path = "crates/courier-app" }
 courier-credential = { path = "crates/courier-credential" }
@@ -50,6 +50,7 @@ futures-util = "0.3"
 iced = { version = "0.13", features = ["tokio", "svg", "image"] }
 keyring = "3.6.3"
 lettre = { version = "0.11.22", default-features = false, features = ["builder", "hostname", "pool", "smtp-transport", "tokio1-rustls-tls"] }
+mail-parser = { version = "1.0", features = ["full_encoding"] }
 oauth2 = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -58,8 +59,11 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync",
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+rustls-native-certs = "0.8"
 ego-tree = "0.11"
 scraper = "0.27"
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
+webpki-roots = "1"
 
 [profile.release]
 lto = "thin"

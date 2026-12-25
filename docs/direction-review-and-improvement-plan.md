@@ -74,11 +74,11 @@
 
 ### P0：仓库卫生与高风险止血（高 ROI、低成本）
 - [x] 执行 `git rm -r --cached target` 停止追踪构建产物（保留本地 `target/` 缓存；默认维持现有 Git 历史不强制重写，避免历史改写风险，若后续确需体积瘦身再专项执行）。
-- [ ] **用 `ammonia` 替换 `courier-security` 的手写 HTML 清洗逻辑**：
+- [x] **用 `ammonia` 替换 `courier-security` 的手写 HTML 清洗逻辑**：
   - 保留远程图片拦截（`data-courier-remote-image="blocked"` 改写可基于 `ammonia::Builder::attribute_filter` 实现）、日志脱敏与附件风险分级；
   - 显式放行 `table` / `thead` / `tbody` / `tfoot` / `tr` / `td` / `th` 及 `colspan`、`rowspan`，修复当前 `courier-render` 读取不到跨行跨列的 Bug。
-- [ ] **用 `mail-parser` 替换 `courier-mime` 内部解析实现**（保持现有对外类型边界不变，降低对上游 crate 的改动）。
-- [ ] **统一 TLS 栈**：消除 IMAP（`async-native-tls`）与 SMTP（`rustls`）双栈混用，优先将 IMAP 侧也切换至 `rustls`（建议搭配系统证书校验器以兼容企业/自签 IMAP 服务器）。
+- [x] **用 `mail-parser` 替换 `courier-mime` 内部解析实现**（保持现有对外类型边界不变，降低对上游 crate 的改动）。
+- [x] **统一 TLS 栈**：消除 IMAP（`async-native-tls`）与 SMTP（`rustls`）双栈混用，优先将 IMAP 侧也切换至 `rustls`（搭配 `rustls-native-certs` + `webpki-roots` 兼容系统/企业根证书与公共 CA）。
 
 ### P1：搜索与主流邮箱协议闭环
 - [ ] **CJK 搜索升级（零依赖方案）**：
