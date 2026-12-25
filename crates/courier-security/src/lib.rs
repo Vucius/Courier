@@ -1,3 +1,9 @@
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ammonia::{Builder, UrlRelative};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,21 +40,55 @@ pub struct SanitizedHtml {
     pub blocked_remote_images: bool,
 }
 
-pub fn sanitize_email_html(input: &str) -> SanitizedHtml {
-    let mut html = strip_comments(input);
-    for tag in [
-        "script", "style", "iframe", "object", "embed", "form", "input", "button",
-    ] {
-        html = strip_tag_blocks(&html, tag);
-    }
+const BLOCKED_SENTINEL_PREFIX: &str = "__courier_blocked_remote_image_";
 
-    let blocked_remote_images = contains_remote_image(&html);
-    html = strip_unsafe_attributes(&html);
-    html = strip_remote_image_sources(&html);
+pub fn sanitize_email_html(input: &str) -> SanitizedHtml {
+    let blocked_remote_images = Arc::new(AtomicBool::new(false));
+    let blocked_flag = Arc::clone(&blocked_remote_images);
+
+    let sentinel_token = unique_blocked_sentinel(input);
+    let sentinel_url = Arc::new(format!("cid:{sentinel_token}"));
+    let filter_sentinel_url = Arc::clone(&sentinel_url);
+
+    let allowed_schemes: HashSet<&str> =
+        HashSet::from(["http", "https", "mailto", "cid", "attachment"]);
+
+    let mut builder = Builder::default();
+    builder
+        .add_tags(&["label", "main", "section", "tfoot"])
+        .rm_tags(&["area", "map"])
+        .add_clean_content_tags(&["embed", "iframe", "noscript", "object", "svg"])
+        .add_generic_attributes(&["aria-hidden", "class", "hidden", "id"])
+        .add_tag_attributes("img", &["data-courier-remote-image"])
+        .add_tag_attributes("td", &["colspan", "rowspan"])
+        .add_tag_attributes("th", &["colspan", "rowspan"])
+        .rm_tag_attributes("blockquote", &["cite"])
+        .rm_tag_attributes("del", &["cite"])
+        .rm_tag_attributes("ins", &["cite"])
+        .rm_tag_attributes("q", &["cite"])
+        .url_schemes(allowed_schemes)
+        .url_relative(UrlRelative::PassThrough)
+        .attribute_filter(move |element, attribute, value| {
+            filter_html_attribute(
+                element,
+                attribute,
+                value,
+                &blocked_flag,
+                &filter_sentinel_url,
+            )
+        });
+
+    let cleaned = builder.clean(input).to_string();
+    let sentinel_attr = format!("src=\"{}\"", sentinel_url.as_str());
+    let html = if blocked_remote_images.load(Ordering::Relaxed) {
+        cleaned.replace(&sentinel_attr, "data-courier-remote-image=\"blocked\"")
+    } else {
+        cleaned
+    };
 
     SanitizedHtml {
-        blocked_remote_images,
         html,
+        blocked_remote_images: blocked_remote_images.load(Ordering::Relaxed),
     }
 }
 
@@ -104,291 +144,88 @@ pub fn classify_attachment(filename: &str, mime_type: &str, size: u64) -> Attach
     }
 }
 
-fn strip_tag_blocks(input: &str, tag: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut rest = input;
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-
-    while let Some(start) = rest.to_ascii_lowercase().find(&open) {
-        output.push_str(&rest[..start]);
-        let after_open = &rest[start..];
-        if let Some(end) = after_open.to_ascii_lowercase().find(&close) {
-            rest = &after_open[end + close.len()..];
-        } else {
-            return output;
+fn unique_blocked_sentinel(input: &str) -> String {
+    let mut nonce = 0u64;
+    loop {
+        let candidate = format!("{BLOCKED_SENTINEL_PREFIX}{nonce}__");
+        if !input.contains(&candidate) {
+            return candidate;
         }
+        nonce = nonce.saturating_add(1);
     }
-
-    output.push_str(rest);
-    output
 }
 
-fn strip_comments(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut rest = input;
-
-    while let Some(start) = rest.find("<!--") {
-        output.push_str(&rest[..start]);
-        let after_start = &rest[start + 4..];
-        if let Some(end) = after_start.find("-->") {
-            rest = &after_start[end + 3..];
-        } else {
-            return output;
-        }
-    }
-
-    output.push_str(rest);
-    output
-}
-
-fn strip_unsafe_attributes(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut rest = input;
-
-    while let Some(start) = rest.find('<') {
-        output.push_str(&rest[..start]);
-        let after_start = &rest[start..];
-        if let Some(end) = after_start.find('>') {
-            output.push_str(&sanitize_tag(&after_start[..=end]));
-            rest = &after_start[end + 1..];
-        } else {
-            output.push_str(after_start);
-            return output;
-        }
-    }
-
-    output.push_str(rest);
-    output
-}
-
-fn sanitize_tag(tag: &str) -> String {
-    if tag.starts_with("</") || tag.starts_with("<!") {
-        return tag.to_string();
-    }
-
-    let tag = tag.trim_end_matches('>');
-    let self_closing = tag.ends_with('/');
-    let inner = tag.trim_start_matches('<').trim_end_matches('/').trim();
-    let Some(name_end) = inner.find(char::is_whitespace) else {
-        return if self_closing {
-            format!("<{} />", inner)
-        } else {
-            format!("<{}>", inner)
-        };
-    };
-    let name = &inner[..name_end];
-    if name.is_empty() {
-        return "<>".to_string();
-    }
-
-    let mut safe = format!("<{}", name);
-    for attr in parse_attrs(&inner[name_end..]) {
-        let attr_name = attr.name.to_ascii_lowercase();
-
-        if !is_allowed_attr(&attr_name) {
-            continue;
-        }
-
-        if attr_name == "href"
-            && attr
-                .value
-                .as_deref()
-                .unwrap_or_default()
-                .trim_start()
-                .to_ascii_lowercase()
-                .starts_with("javascript:")
-        {
-            continue;
-        }
-
-        safe.push(' ');
-        safe.push_str(&attr.name);
-        if let Some(value) = attr.value {
-            safe.push_str("=\"");
-            safe.push_str(&escape_attr_value(&value));
-            safe.push('"');
-        }
-    }
-
-    if self_closing {
-        safe.push_str(" />");
-    } else {
-        safe.push('>');
-    }
-    safe
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct HtmlAttr {
-    name: String,
-    value: Option<String>,
-}
-
-fn parse_attrs(input: &str) -> Vec<HtmlAttr> {
-    let mut attrs = Vec::new();
-    let mut rest = input.trim();
-
-    while !rest.is_empty() {
-        let name_end = rest
-            .find(|ch: char| ch.is_whitespace() || ch == '=' || ch == '/' || ch == '>')
-            .unwrap_or(rest.len());
-        let name = rest[..name_end].trim();
-        if name.is_empty() {
-            break;
-        }
-
-        rest = rest[name_end..].trim_start();
-        let mut value = None;
-
-        if let Some(after_equals) = rest.strip_prefix('=') {
-            rest = after_equals.trim_start();
-            match rest.chars().next() {
-                Some('"') | Some('\'') => {
-                    let quote = rest.chars().next().unwrap();
-                    let value_start = quote.len_utf8();
-                    if let Some(value_end) = rest[value_start..].find(quote) {
-                        value = Some(rest[value_start..value_start + value_end].to_string());
-                        rest = rest[value_start + value_end + quote.len_utf8()..].trim_start();
-                    } else {
-                        value = Some(rest[value_start..].to_string());
-                        rest = "";
-                    }
-                }
-                Some(_) => {
-                    let value_end = rest
-                        .find(|ch: char| ch.is_whitespace() || ch == '/' || ch == '>')
-                        .unwrap_or(rest.len());
-                    value = Some(rest[..value_end].to_string());
-                    rest = rest[value_end..].trim_start();
-                }
-                None => rest = "",
-            }
-        }
-
-        attrs.push(HtmlAttr {
-            name: name.to_string(),
-            value,
-        });
-    }
-
-    attrs
-}
-
-fn is_allowed_attr(name: &str) -> bool {
-    matches!(
-        name,
-        "href"
-            | "src"
-            | "alt"
-            | "title"
-            | "width"
-            | "height"
-            | "class"
-            | "id"
-            | "hidden"
-            | "aria-hidden"
-            | "data-courier-remote-image"
-    )
-}
-
-fn escape_attr_value(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn contains_remote_image(input: &str) -> bool {
-    let lower = input.to_ascii_lowercase();
-    let mut rest = lower.as_str();
-
-    while let Some(start) = rest.find("<img") {
-        let after_start = &rest[start..];
-        if let Some(end) = after_start.find('>') {
-            let tag = &after_start[..=end];
-            if tag.contains("src=\"http://")
-                || tag.contains("src='http://")
-                || tag.contains("src=http://")
-                || tag.contains("src=\"https://")
-                || tag.contains("src='https://")
-                || tag.contains("src=https://")
+fn filter_html_attribute<'u>(
+    element: &str,
+    attribute: &str,
+    value: &'u str,
+    blocked_remote_images: &AtomicBool,
+    sentinel_url: &str,
+) -> Option<Cow<'u, str>> {
+    match (element, attribute) {
+        ("a", "href") => {
+            let trimmed = trim_ascii_controls_and_space(value);
+            if has_scheme_ignore_ascii_case(trimmed, "http://")
+                || has_scheme_ignore_ascii_case(trimmed, "https://")
+                || has_scheme_ignore_ascii_case(trimmed, "mailto:")
             {
-                return true;
-            }
-            rest = &after_start[end + 1..];
-        } else {
-            return false;
-        }
-    }
-
-    false
-}
-
-fn strip_remote_image_sources(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut rest = input;
-
-    while let Some(start) = rest.to_ascii_lowercase().find("<img") {
-        output.push_str(&rest[..start]);
-        let after_start = &rest[start..];
-        if let Some(end) = after_start.find('>') {
-            let tag = &after_start[..=end];
-            output.push_str(&strip_remote_src_from_tag(tag));
-            rest = &after_start[end + 1..];
-        } else {
-            output.push_str(after_start);
-            return output;
-        }
-    }
-
-    output.push_str(rest);
-    output
-}
-
-fn strip_remote_src_from_tag(tag: &str) -> String {
-    let lower = tag.to_ascii_lowercase();
-    let Some(src_start) = lower.find("src=") else {
-        return tag.to_string();
-    };
-    let value_start = src_start + 4;
-    let quote = tag[value_start..].chars().next();
-
-    let (value_end, value) = match quote {
-        Some('"') | Some('\'') => {
-            let quote = quote.unwrap();
-            let after_quote = value_start + quote.len_utf8();
-            if let Some(end) = tag[after_quote..].find(quote) {
-                (
-                    after_quote + end + quote.len_utf8(),
-                    &tag[after_quote..after_quote + end],
-                )
+                Some(Cow::Borrowed(trimmed))
             } else {
-                return tag.to_string();
+                None
             }
         }
-        Some(_) => {
-            let end = tag[value_start..]
-                .find(|ch: char| ch.is_whitespace() || ch == '>')
-                .map(|end| value_start + end)
-                .unwrap_or(tag.len() - 1);
-            (end, &tag[value_start..end])
+        ("img", "src") => {
+            let trimmed = trim_ascii_controls_and_space(value);
+            if trimmed.contains(BLOCKED_SENTINEL_PREFIX) {
+                return None;
+            }
+            if is_remote_image_url(trimmed) {
+                blocked_remote_images.store(true, Ordering::Relaxed);
+                return Some(Cow::Owned(sentinel_url.to_string()));
+            }
+            if has_scheme_ignore_ascii_case(trimmed, "cid:")
+                || has_scheme_ignore_ascii_case(trimmed, "attachment:")
+                || is_safe_attachment_filename(trimmed)
+            {
+                Some(Cow::Borrowed(trimmed))
+            } else {
+                None
+            }
         }
-        None => return tag.to_string(),
-    };
-
-    if !(value.to_ascii_lowercase().starts_with("http://")
-        || value.to_ascii_lowercase().starts_with("https://"))
-    {
-        return tag.to_string();
+        ("img", "data-courier-remote-image") => {
+            if value == "blocked" {
+                Some(Cow::Borrowed(value))
+            } else {
+                None
+            }
+        }
+        _ => Some(Cow::Borrowed(value)),
     }
+}
 
-    let mut clean = String::with_capacity(tag.len());
-    clean.push_str(&tag[..src_start]);
-    clean.push_str("data-courier-remote-image=\"blocked\"");
-    clean.push_str(&tag[value_end..]);
-    clean
+fn trim_ascii_controls_and_space(value: &str) -> &str {
+    value.trim_matches(|ch: char| ch.is_ascii_whitespace() || ch.is_ascii_control())
+}
+
+fn has_scheme_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn is_remote_image_url(value: &str) -> bool {
+    has_scheme_ignore_ascii_case(value, "http://")
+        || has_scheme_ignore_ascii_case(value, "https://")
+        || value.starts_with("//")
+}
+
+fn is_safe_attachment_filename(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('.')
+        && !value.contains("..")
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.contains(':')
 }
 
 fn is_blocked_extension(extension: &str) -> bool {
@@ -447,17 +284,45 @@ mod tests {
         assert!(!sanitized.html.contains("script"));
         assert!(!sanitized.html.contains("onclick"));
         assert!(!sanitized.html.contains("https://example.test/a.png"));
+        assert!(sanitized.html.contains("data-courier-remote-image=\"blocked\""));
         assert!(sanitized.blocked_remote_images);
+    }
+
+    #[test]
+    fn sanitizer_blocks_obfuscated_xss_and_protocol_relative_images() {
+        let sanitized = sanitize_email_html(
+            r#"<scr<script>ipt>alert(1)</script><svg onload="alert(1)"><text>x</text></svg><img src="&#104;ttps://example.test/entity.png"><img src="//example.test/proto.png"><img src="cid:inline-1@example.test">"#,
+        );
+
+        assert!(!sanitized.html.contains("alert(1)"));
+        assert!(!sanitized.html.contains("<svg"));
+        assert!(!sanitized.html.contains("example.test/entity.png"));
+        assert!(!sanitized.html.contains("example.test/proto.png"));
+        assert!(sanitized.html.contains("cid:inline-1@example.test"));
+        assert!(sanitized.blocked_remote_images);
+    }
+
+    #[test]
+    fn sanitizer_preserves_table_spans_and_quote_markers() {
+        let sanitized = sanitize_email_html(
+            r#"<div class="gmail_quote" id="q1"><table><thead><tr><th colspan="2">Summary</th></tr></thead><tbody><tr><td rowspan="3">Item</td><td>Value</td></tr></tbody><tfoot><tr><td colspan="2">End</td></tr></tfoot></table></div>"#,
+        );
+
+        assert!(sanitized.html.contains("class=\"gmail_quote\""));
+        assert!(sanitized.html.contains("colspan=\"2\""));
+        assert!(sanitized.html.contains("rowspan=\"3\""));
+        assert!(sanitized.html.contains("<tfoot>"));
     }
 
     #[test]
     fn sanitizer_keeps_safe_links_and_removes_javascript_links() {
         let sanitized = sanitize_email_html(
-            r#"<a href="https://example.test">ok</a><a href="javascript:alert(1)">bad</a>"#,
+            r#"<a href="https://example.test">ok</a><a href="javascript:alert(1)">bad</a><a href="data:text/html,bad">data</a>"#,
         );
 
         assert!(sanitized.html.contains("https://example.test"));
         assert!(!sanitized.html.contains("javascript:"));
+        assert!(!sanitized.html.contains("data:text/html"));
     }
 
     #[test]
@@ -470,6 +335,18 @@ mod tests {
         assert!(!sanitized.html.contains("style"));
         assert!(!sanitized.html.contains("onclick"));
         assert!(!sanitized.html.contains("alert with spaces"));
+    }
+
+    #[test]
+    fn sanitizer_rejects_local_path_traversal_images() {
+        let sanitized = sanitize_email_html(
+            r#"<img src="/SANDBOX_TARGET/secret.png"><img src="../secret.png"><img src="logo.png">"#,
+        );
+
+        assert!(!sanitized.html.contains("/SANDBOX_TARGET/secret.png"));
+        assert!(!sanitized.html.contains("../secret.png"));
+        assert!(sanitized.html.contains("src=\"logo.png\""));
+        assert!(!sanitized.blocked_remote_images);
     }
 
     #[test]

@@ -452,7 +452,7 @@ mod tests {
             <h2>Digest</h2>
             <p><strong>Ship</strong> <em>today</em></p>
             <ul><li>One</li><li><a href="https://example.test/two">Two</a></li></ul>
-            <table><thead><tr><th>Name</th><th>Status</th></tr></thead><tbody><tr><td>Courier</td><td>Ready</td></tr></tbody></table>
+            <table><thead><tr><th colspan="2">Name</th><th>Status</th></tr></thead><tbody><tr><td rowspan="2">Courier</td><td>Ready</td><td>OK</td></tr></tbody></table>
             <hr>
             "#,
         );
@@ -464,9 +464,14 @@ mod tests {
         assert!(tree.nodes.iter().any(
             |node| matches!(node, RenderNode::List { ordered: false, items } if items.len() == 2)
         ));
-        assert!(tree.nodes.iter().any(
-            |node| matches!(node, RenderNode::Table { rows } if rows.len() == 2 && rows[0].cells[0].header)
-        ));
+        assert!(tree.nodes.iter().any(|node| matches!(
+            node,
+            RenderNode::Table { rows }
+                if rows.len() == 2
+                    && rows[0].cells[0].header
+                    && rows[0].cells[0].colspan == 2
+                    && rows[1].cells[0].rowspan == 2
+        )));
         assert!(
             tree.nodes
                 .iter()
