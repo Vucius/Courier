@@ -733,6 +733,7 @@ mod tests {
                 uid_validity: 11,
                 last_uid: 42,
                 highest_modseq: Some(9001),
+                sync_state: None,
             },
             messages: vec![RemoteMessage {
                 id: MessageId("message:remote".to_string()),
@@ -938,6 +939,7 @@ mod tests {
                 uid_validity: 1,
                 last_uid: 2,
                 highest_modseq: None,
+                sync_state: None,
             },
             messages: vec![RemoteMessage {
                 id: body.id.clone(),
@@ -1118,6 +1120,7 @@ mod tests {
                     uid_validity: 7,
                     last_uid: 20,
                     highest_modseq: Some(100),
+                    sync_state: None,
                 },
             )
             .expect("seed cursor");
@@ -1162,6 +1165,7 @@ mod tests {
                 uid_validity: 7,
                 last_uid: 20,
                 highest_modseq: Some(105),
+                sync_state: None,
             },
             messages: Vec::new(),
             deleted_messages: Vec::new(),

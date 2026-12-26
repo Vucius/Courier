@@ -146,11 +146,13 @@ pub struct Draft {
     pub attachments: Vec<AttachmentId>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncCursor {
     pub uid_validity: u32,
     pub last_uid: u32,
     pub highest_modseq: Option<u64>,
+    #[serde(default)]
+    pub sync_state: Option<String>,
 }
 
 impl AccountThread {

@@ -21,7 +21,7 @@ linux_png = "packaging/icons/courier.png"
 [windows]
 installer = "msi"
 installer_metadata = "packaging/installers/courier.installers.toml"
-upgrade_code = "00000000-0000-0000-0000-000000000000"
+upgrade_code = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
 install_scope = "perUser"
 
 [linux]

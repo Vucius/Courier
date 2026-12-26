@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS mailboxes (
     uid_validity    INTEGER,
     last_uid        INTEGER DEFAULT 0,
     highest_modseq  INTEGER,
+    sync_state      TEXT,
     unread_count    INTEGER DEFAULT 0,
     total_count     INTEGER DEFAULT 0
 );

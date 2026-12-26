@@ -63,10 +63,13 @@ pub fn parse_rfc822(raw: &[u8]) -> Result<ParsedMessage> {
     }
 
     if let Some(empty_multipart) = root.parts().find(|part| {
-        part.is_multipart()
+        let is_multipart_ct = part
+            .content_type()
+            .is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("multipart"));
+        (part.is_multipart() || is_multipart_ct)
             && part
                 .boundary()
-                .is_some_and(|boundary| boundary.trim().is_empty())
+                .is_none_or(|boundary| boundary.trim().is_empty())
     }) {
         let media_type = part_mime_type(empty_multipart);
         return Err(Error::InvalidBoundary(media_type));
@@ -256,7 +259,11 @@ fn collect_body_text<'m>(parts: impl Iterator<Item = MessagePart<'m>>) -> Option
     let mut collected = Vec::new();
     for part in parts {
         if let Some(text) = part.text() {
-            collected.push(text.trim_end_matches(['\r', '\n']).to_string());
+            collected.push(
+                text.trim_start_matches('\u{feff}')
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string(),
+            );
         }
     }
 

@@ -76,6 +76,9 @@ $manifestText = Get-Content -Raw -LiteralPath (Join-Path $Root "packaging/releas
 if ($manifestText.Contains("pending-")) {
     throw "release-manifest still contains pending installer placeholders"
 }
+if ($appToml.Contains("00000000-0000-0000-0000-000000000000")) {
+    throw "courier.app.toml still contains an all-zero Windows upgrade_code placeholder"
+}
 
 foreach ($needle in @(
     "preserve_user_data_on_uninstall = true",

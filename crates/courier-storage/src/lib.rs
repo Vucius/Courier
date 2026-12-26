@@ -131,6 +131,9 @@ impl Storage {
         if ensure_accounts_oauth_client_id_column(&connection)? {
             compatibility_steps.push("accounts.oauth_client_id".to_string());
         }
+        if ensure_mailboxes_sync_state_column(&connection)? {
+            compatibility_steps.push("mailboxes.sync_state".to_string());
+        }
         compatibility_steps.extend(ensure_attachment_metadata_columns(&connection)?);
         compatibility_steps.extend(ensure_tasks_retry_columns(&connection)?);
         if ensure_fts5_trigram_index(&mut connection)? {
@@ -547,7 +550,7 @@ impl Storage {
         let cursor = connection
             .query_row(
                 r#"
-                SELECT uid_validity, last_uid, highest_modseq
+                SELECT uid_validity, last_uid, highest_modseq, sync_state
                 FROM mailboxes
                 WHERE id = ?1
                 "#,
@@ -556,10 +559,12 @@ impl Storage {
                     let uid_validity = row.get::<_, Option<i64>>(0)?.unwrap_or_default();
                     let last_uid = row.get::<_, Option<i64>>(1)?.unwrap_or_default();
                     let highest_modseq = row.get::<_, Option<i64>>(2)?;
+                    let sync_state = row.get::<_, Option<String>>(3)?;
                     Ok(SyncCursor {
                         uid_validity: non_negative_u32(uid_validity),
                         last_uid: non_negative_u32(last_uid),
                         highest_modseq: highest_modseq.map(non_negative_u64),
+                        sync_state,
                     })
                 },
             )
@@ -579,7 +584,8 @@ impl Storage {
             UPDATE mailboxes
             SET uid_validity = ?2,
                 last_uid = ?3,
-                highest_modseq = ?4
+                highest_modseq = ?4,
+                sync_state = ?5
             WHERE id = ?1
             "#,
             params![
@@ -587,6 +593,7 @@ impl Storage {
                 i64::from(cursor.uid_validity),
                 i64::from(cursor.last_uid),
                 cursor.highest_modseq.map(u64_to_i64),
+                cursor.sync_state,
             ],
         )?;
         Ok(())
@@ -635,7 +642,8 @@ impl Storage {
             r#"
             UPDATE mailboxes
             SET last_uid = 0,
-                highest_modseq = NULL
+                highest_modseq = NULL,
+                sync_state = NULL
             WHERE id = ?1
             "#,
             params![mailbox_id.0],
@@ -2486,6 +2494,14 @@ fn ensure_accounts_oauth_client_id_column(connection: &Connection) -> Result<boo
     Ok(false)
 }
 
+fn ensure_mailboxes_sync_state_column(connection: &Connection) -> Result<bool> {
+    if !table_has_column(connection, "mailboxes", "sync_state")? {
+        connection.execute("ALTER TABLE mailboxes ADD COLUMN sync_state TEXT", [])?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn ensure_attachment_metadata_columns(connection: &Connection) -> Result<Vec<String>> {
     let mut added = Vec::new();
     if !table_has_column(connection, "attachments", "content_id")? {
@@ -3440,6 +3456,55 @@ SGVsbG8=
                 .list_trusted_senders()
                 .expect("list empty trusted")
                 .is_empty()
+        );
+
+        std::fs::remove_dir_all(data_dir).expect("remove test data");
+    }
+
+    #[test]
+    fn sync_cursor_persists_and_resets_sync_state() {
+        let data_dir = test_data_dir("sync-state-cursor");
+        let storage = Storage::open(&data_dir).expect("open storage");
+        storage.initialize().expect("initialize storage");
+
+        let account = AccountSummary {
+            id: AccountId("account:jmap".to_string()),
+            email: "jmap@example.test".to_string(),
+            provider: ProviderKind::Jmap,
+        };
+        let inbox = MailboxSummary {
+            id: MailboxId("account:jmap:inbox".to_string()),
+            account_id: account.id.clone(),
+            name: "Inbox".to_string(),
+            role: MailboxRole::Inbox,
+            unread_count: 0,
+        };
+        storage.upsert_account(&account).expect("upsert account");
+        storage.upsert_mailbox(&inbox).expect("upsert mailbox");
+
+        let cursor = SyncCursor {
+            uid_validity: 0,
+            last_uid: 0,
+            highest_modseq: None,
+            sync_state: Some(r#"{"queryState":"q1","emailState":"e1"}"#.to_string()),
+        };
+        storage
+            .update_mailbox_sync_cursor(&inbox.id, &cursor)
+            .expect("save sync state");
+        assert_eq!(
+            storage.mailbox_sync_cursor(&inbox.id).expect("load cursor"),
+            cursor
+        );
+
+        storage
+            .reset_mailbox_for_uidvalidity_change(&inbox.id)
+            .expect("reset mailbox");
+        assert_eq!(
+            storage
+                .mailbox_sync_cursor(&inbox.id)
+                .expect("load reset cursor")
+                .sync_state,
+            None
         );
 
         std::fs::remove_dir_all(data_dir).expect("remove test data");
