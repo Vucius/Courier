@@ -1,0 +1,215 @@
+name: Release Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Numeric release version (e.g. 0.1.0). Leave empty to read crates/courier-ui/Cargo.toml."
+        required: false
+        default: ""
+      publish_release:
+        description: "Create or update a Draft GitHub Release with all built installers"
+        type: boolean
+        required: false
+        default: true
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build-installers:
+    name: Build Installer (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos
+          - os: windows-latest
+            platform: windows
+          - os: ubuntu-latest
+            platform: linux
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        run: |
+          $raw = "${{ inputs.version }}"
+          if ([string]::IsNullOrWhiteSpace($raw)) {
+            if ("${{ github.ref_type }}" -eq "tag") {
+              $raw = "${{ github.ref_name }}"
+            } else {
+              $cargoToml = Get-Content -Raw -LiteralPath "crates/courier-ui/Cargo.toml"
+              $match = [regex]::Match($cargoToml, '(?m)^\s*version\s*=\s*"([^"]+)"\s*$')
+              if (-not $match.Success) {
+                throw "Unable to read version from crates/courier-ui/Cargo.toml"
+              }
+              $raw = $match.Groups[1].Value
+            }
+          }
+          $version = $raw.Trim().TrimStart('v')
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Release version must use numeric X.Y.Z format (got '$version')"
+          }
+          $tag = "v$version"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release version: $version (tag $tag)"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify release smoke metadata
+        shell: pwsh
+        run: ./packaging/verify-release-smoke.ps1
+
+      - name: Build release desktop binary
+        run: cargo build -p courier-ui --release --locked
+
+      - name: Install packaging tools (Linux)
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y imagemagick librsvg2-bin rpm
+
+      - name: Install packaging tools (macOS)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          brew install imagemagick
+
+      - name: Install packaging tools (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command magick -ErrorAction SilentlyContinue)) {
+            choco install -y imagemagick
+          }
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix
+          }
+          $dotnetTools = Join-Path $env:USERPROFILE ".dotnet/tools"
+          if (Test-Path -LiteralPath $dotnetTools) {
+            $dotnetTools | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+
+      - name: Generate raster icons
+        shell: pwsh
+        run: ./packaging/generate-icons.ps1
+
+      - name: Build platform installer
+        shell: pwsh
+        run: ./packaging/build-installers.ps1 -Platform ${{ matrix.platform }} -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Collect release assets
+        shell: pwsh
+        run: |
+          $outDir = "target/release/release-assets"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $patterns = @("*.dmg", "*.msi", "*.deb", "*.rpm", "*.AppImage")
+          $found = @()
+          foreach ($pattern in $patterns) {
+            $items = Get-ChildItem -Path "target/release/installers" -Filter $pattern -File -ErrorAction SilentlyContinue
+            foreach ($item in $items) {
+              Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $outDir $item.Name) -Force
+              $found += $item.Name
+            }
+          }
+          if ($found.Count -eq 0) {
+            throw "No installer artifacts were produced for ${{ matrix.platform }}"
+          }
+          Write-Host "Collected release assets: $($found -join ', ')"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: courier-installer-${{ matrix.platform }}
+          path: target/release/release-assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Draft GitHub Release
+    needs: build-installers
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $raw = "${{ inputs.version }}"
+          if ([string]::IsNullOrWhiteSpace($raw)) {
+            if ("${{ github.ref_type }}" -eq "tag") {
+              $raw = "${{ github.ref_name }}"
+            } else {
+              $cargoToml = Get-Content -Raw -LiteralPath "crates/courier-ui/Cargo.toml"
+              $match = [regex]::Match($cargoToml, '(?m)^\s*version\s*=\s*"([^"]+)"\s*$')
+              $raw = $match.Groups[1].Value
+            }
+          }
+          $version = $raw.Trim().TrimStart('v')
+          $tag = "v$version"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Download installer artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: courier-installer-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          TITLE="Courier ${TAG}"
+          EXTRA_ARGS=()
+          if [ "${{ inputs.prerelease }}" = "true" ]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --draft \
+              --target "${{ github.sha }}" \
+              --title "$TITLE" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
