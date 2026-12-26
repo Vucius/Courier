@@ -915,6 +915,85 @@ impl Storage {
         collect_rows(rows)
     }
 
+    pub fn load_message_body(&self, message_id: &MessageId) -> Result<Option<MessageBody>> {
+        let connection = self.connection()?;
+        let mut body = connection
+            .query_row(
+                r#"
+                SELECT
+                    m.id,
+                    m.thread_id,
+                    m.subject,
+                    m."from",
+                    m."to",
+                    b.content_type,
+                    b.body
+                FROM messages m
+                JOIN message_bodies b ON b.message_id = m.id
+                WHERE m.id = ?1
+                LIMIT 1
+                "#,
+                params![message_id.0],
+                |row| {
+                    let to: String = row.get(4)?;
+                    Ok(MessageBody {
+                        id: MessageId(row.get(0)?),
+                        thread_id: ThreadId(row.get(1)?),
+                        subject: row.get(2)?,
+                        from: row.get(3)?,
+                        to: split_recipients(&to),
+                        content_type: row.get(5)?,
+                        body: row.get(6)?,
+                        attachments: Vec::new(),
+                    })
+                },
+            )
+            .optional()
+            .map_err(Error::from)?;
+
+        if let Some(body) = body.as_mut() {
+            body.attachments = self
+                .list_attachments(&body.id)?
+                .into_iter()
+                .map(AttachmentSummary::from)
+                .collect();
+        }
+
+        Ok(body)
+    }
+
+    pub fn set_sender_trusted(&self, sender: &str, trusted: bool) -> Result<bool> {
+        let Some(email) = normalize_sender_email(sender) else {
+            return Ok(false);
+        };
+        let connection = self.connection()?;
+        if trusted {
+            connection.execute(
+                r#"
+                INSERT INTO trusted_senders (sender_email, created_at)
+                VALUES (?1, unixepoch())
+                ON CONFLICT(sender_email) DO NOTHING
+                "#,
+                params![email],
+            )?;
+        } else {
+            connection.execute(
+                "DELETE FROM trusted_senders WHERE sender_email = ?1",
+                params![email],
+            )?;
+        }
+        Ok(true)
+    }
+
+    pub fn list_trusted_senders(&self) -> Result<Vec<String>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT sender_email FROM trusted_senders ORDER BY sender_email COLLATE NOCASE",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        collect_rows(rows)
+    }
+
     pub fn load_message_for_thread(&self, thread_id: &ThreadId) -> Result<Option<MessageBody>> {
         let connection = self.connection()?;
         let mut body = connection
@@ -2204,6 +2283,28 @@ fn stored_attachment_id(message_id: &MessageId, attachment_id: &AttachmentId) ->
     AttachmentId(format!("{}:{}", message_id.0, attachment_id.0))
 }
 
+pub fn normalize_sender_email(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let candidate = if let (Some(start), Some(end)) = (trimmed.rfind('<'), trimmed.rfind('>'))
+        && start + 1 < end
+    {
+        &trimmed[start + 1..end]
+    } else {
+        trimmed
+    };
+
+    let normalized = candidate.trim().to_ascii_lowercase();
+    if normalized.contains('@') && !normalized.chars().any(char::is_whitespace) {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
 fn safe_path_segment(value: &str) -> String {
     value
         .chars()
@@ -3319,6 +3420,27 @@ SGVsbG8=
 
         let rebuilt = storage.rebuild_search_index().expect("rebuild index");
         assert_eq!(rebuilt, 2);
+
+        assert!(
+            storage
+                .set_sender_trusted("财务中心 <FINANCE@Example.Test>", true)
+                .expect("trust sender")
+        );
+        assert_eq!(
+            storage.list_trusted_senders().expect("list trusted"),
+            vec!["finance@example.test".to_string()]
+        );
+        assert!(
+            storage
+                .set_sender_trusted("finance@example.test", false)
+                .expect("untrust sender")
+        );
+        assert!(
+            storage
+                .list_trusted_senders()
+                .expect("list empty trusted")
+                .is_empty()
+        );
 
         std::fs::remove_dir_all(data_dir).expect("remove test data");
     }

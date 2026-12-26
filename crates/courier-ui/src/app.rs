@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::components::icon::Icon;
-use courier_app::{EngineConfig, EngineHandle, spawn_engine};
+use courier_app::{EngineConfig, EngineHandle, open_with_system_default, spawn_engine};
 use courier_proto::{
     AccountConfig, AccountId, AccountState, AttachmentId, AttachmentOpenRequest, AttachmentPreview,
     AttachmentTransfer, AuthType, ConflictResolution, ConflictSummary, CredentialKind,
@@ -10,7 +11,7 @@ use courier_proto::{
     MessageBody, MessageId, NotificationKind, NotificationPolicyState, ProviderKind, SendQueueItem,
     ThreadId, ThreadSummary,
 };
-use courier_render::{RenderTree, render_tree_from_html, render_tree_from_text};
+use courier_render::{RenderTree, render_tree_from_html_with_policy, render_tree_from_text};
 use iced::futures::SinkExt;
 use iced::keyboard::{Key, Modifiers, key};
 use iced::widget::{column, container, progress_bar, row, text};
@@ -62,6 +63,13 @@ pub enum Message {
     #[allow(dead_code)]
     SetNotificationsQuietFor(i64),
     DismissAttachmentNotice,
+    OpenInBrowser(MessageId),
+    LinkClicked(String),
+    ConfirmOpenLink(String),
+    DismissLinkConfirm,
+    AllowRemoteImagesOnce(MessageId),
+    SetSenderTrusted(String, bool),
+    ToggleQuoteCollapsed(usize),
     ClearNotifications,
     #[allow(dead_code)]
     ResolveConflict(MessageId, ConflictResolution),
@@ -122,6 +130,10 @@ pub struct App {
     selected_thread: Option<ThreadId>,
     selected_body: Option<MessageBody>,
     selected_render: Option<RenderTree>,
+    trusted_senders: HashSet<String>,
+    allowed_remote_image_messages: HashSet<MessageId>,
+    pending_link_url: Option<String>,
+    expanded_quotes: HashSet<usize>,
     attachment_preview: Option<AttachmentPreview>,
     attachment_open: Option<AttachmentOpenRequest>,
     attachment_transfers: Vec<AttachmentTransfer>,
@@ -177,6 +189,10 @@ pub fn init() -> (App, Task<Message>) {
         selected_thread: None,
         selected_body: None,
         selected_render: None,
+        trusted_senders: HashSet::new(),
+        allowed_remote_image_messages: HashSet::new(),
+        pending_link_url: None,
+        expanded_quotes: HashSet::new(),
         attachment_preview: None,
         attachment_open: None,
         attachment_transfers: Vec::new(),
@@ -435,7 +451,10 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::CancelActivePanel => {
-            if app.shortcuts_help_visible {
+            if app.pending_link_url.is_some() {
+                app.pending_link_url = None;
+                app.status = "Cancelled opening external link".to_string();
+            } else if app.shortcuts_help_visible {
                 app.shortcuts_help_visible = false;
                 start_view_transition(app, "Reader");
                 app.status = "Shortcuts help closed".to_string();
@@ -774,6 +793,75 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::DismissAttachmentNotice => {
             app.attachment_preview = None;
             app.attachment_open = None;
+            Task::none()
+        }
+        Message::OpenInBrowser(message_id) => {
+            let engine = app.engine.clone();
+            app.status = "Opening offline safe HTML preview in browser".to_string();
+            Task::perform(
+                async move {
+                    let _ = engine
+                        .send(EngineCommand::OpenMessageInBrowser(message_id))
+                        .await;
+                },
+                |_| Message::SyncQueued,
+            )
+        }
+        Message::LinkClicked(url) => {
+            app.pending_link_url = Some(url);
+            app.status = "Review external link before opening".to_string();
+            Task::none()
+        }
+        Message::ConfirmOpenLink(url) => {
+            app.pending_link_url = None;
+            let engine = app.engine.clone();
+            app.status = "Opening link in system browser".to_string();
+            Task::perform(
+                async move {
+                    let _ = engine.send(EngineCommand::OpenExternalLink(url)).await;
+                },
+                |_| Message::SyncQueued,
+            )
+        }
+        Message::DismissLinkConfirm => {
+            app.pending_link_url = None;
+            app.status = "Cancelled opening external link".to_string();
+            Task::none()
+        }
+        Message::AllowRemoteImagesOnce(message_id) => {
+            app.allowed_remote_image_messages.insert(message_id);
+            refresh_selected_render_tree(app);
+            app.status = "Allowed remote images for this message".to_string();
+            Task::none()
+        }
+        Message::SetSenderTrusted(sender, trusted) => {
+            if let Some(normalized) = normalize_sender_email(&sender) {
+                if trusted {
+                    app.trusted_senders.insert(normalized);
+                } else {
+                    app.trusted_senders.remove(&normalized);
+                }
+            }
+            refresh_selected_render_tree(app);
+            let engine = app.engine.clone();
+            app.status = if trusted {
+                "Sender added to trusted list".to_string()
+            } else {
+                "Sender removed from trusted list".to_string()
+            };
+            Task::perform(
+                async move {
+                    let _ = engine
+                        .send(EngineCommand::SetSenderTrusted { sender, trusted })
+                        .await;
+                },
+                |_| Message::SyncQueued,
+            )
+        }
+        Message::ToggleQuoteCollapsed(index) => {
+            if !app.expanded_quotes.insert(index) {
+                app.expanded_quotes.remove(&index);
+            }
             Task::none()
         }
         Message::ClearNotifications => {
@@ -1182,6 +1270,12 @@ fn main_window_view(app: &App) -> Element<'_, Message> {
                 draft_body: &app.draft_body,
                 account_display,
                 network_online: app.network_online,
+                sender_trusted: app
+                    .selected_body
+                    .as_ref()
+                    .is_some_and(|body| is_sender_trusted(app, &body.from)),
+                pending_link_url: app.pending_link_url.as_deref(),
+                expanded_quotes: &app.expanded_quotes,
             },
         ));
         reader_stack.into()
@@ -2175,6 +2269,10 @@ fn handle_engine_event(app: &mut App, event: EngineEvent) -> Task<Message> {
             app.identities = identities;
             app.status = "Identities loaded".to_string();
         }
+        EngineEvent::TrustedSendersUpdated(senders) => {
+            app.trusted_senders = senders.into_iter().collect();
+            refresh_selected_render_tree(app);
+        }
         EngineEvent::MailboxesUpdated(mailboxes) => {
             app.mailboxes = mailboxes;
             app.status = "Mailboxes loaded".to_string();
@@ -2203,7 +2301,10 @@ fn handle_engine_event(app: &mut App, event: EngineEvent) -> Task<Message> {
         }
         EngineEvent::OAuth2AuthorizationStarted(result) => {
             app.status = match result {
-                Ok(request) => format!("OAuth2 authorization ready: {}", request.auth_url),
+                Ok(request) => match open_with_system_default(&request.auth_url) {
+                    Ok(()) => "Opened OAuth2 sign-in in system browser".to_string(),
+                    Err(_) => format!("OAuth2 authorization ready: {}", request.auth_url),
+                },
                 Err(error) => format!("OAuth2 setup failed: {error}"),
             };
         }
@@ -2245,7 +2346,10 @@ fn handle_engine_event(app: &mut App, event: EngineEvent) -> Task<Message> {
             app.status = "Threads updated".to_string();
         }
         EngineEvent::MessageLoaded(body) => {
-            app.selected_render = Some(render_message_body(&body));
+            app.pending_link_url = None;
+            app.expanded_quotes.clear();
+            let allow_remote = is_remote_images_allowed(app, &body);
+            app.selected_render = Some(render_message_body(&body, allow_remote));
             app.selected_thread = Some(body.thread_id.clone());
             app.selected_body = Some(body);
             app.status = "Message loaded".to_string();
@@ -2378,11 +2482,46 @@ fn active_account_id(app: &App) -> AccountId {
     AccountId("local-demo".to_string())
 }
 
-fn render_message_body(body: &MessageBody) -> RenderTree {
+fn render_message_body(body: &MessageBody, allow_remote_images: bool) -> RenderTree {
     if body.content_type.to_ascii_lowercase().contains("html") {
-        render_tree_from_html(&body.body)
+        render_tree_from_html_with_policy(&body.body, allow_remote_images)
     } else {
         render_tree_from_text(&body.body)
+    }
+}
+
+fn normalize_sender_email(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if let (Some(start), Some(end)) = (trimmed.rfind('<'), trimmed.rfind('>'))
+        && start + 1 < end
+    {
+        &trimmed[start + 1..end]
+    } else {
+        trimmed
+    };
+    let normalized = candidate.trim().to_ascii_lowercase();
+    if normalized.contains('@') && !normalized.chars().any(char::is_whitespace) {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
+fn is_sender_trusted(app: &App, sender: &str) -> bool {
+    normalize_sender_email(sender).is_some_and(|email| app.trusted_senders.contains(&email))
+}
+
+fn is_remote_images_allowed(app: &App, body: &MessageBody) -> bool {
+    app.allowed_remote_image_messages.contains(&body.id) || is_sender_trusted(app, &body.from)
+}
+
+fn refresh_selected_render_tree(app: &mut App) {
+    if let Some(body) = app.selected_body.as_ref() {
+        let allow_remote = is_remote_images_allowed(app, body);
+        app.selected_render = Some(render_message_body(body, allow_remote));
     }
 }
 
@@ -2404,6 +2543,7 @@ fn keyboard_shortcut(key: Key, modifiers: Modifiers) -> Option<Message> {
             Some(Message::SelectPreviousThread)
         }
         Key::Character("m") => Some(Message::OpenSelectedThreadContext),
+        Key::Character("e") => Some(Message::ArchiveSelected),
         Key::Character("r") => Some(Message::ReplyInline),
         Key::Character("d") | Key::Named(key::Named::Delete) => Some(Message::TrashSelected),
         Key::Character("?") => Some(Message::ToggleShortcutsHelp),

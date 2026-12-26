@@ -1,4 +1,4 @@
-use courier_security::sanitize_email_html;
+use courier_security::sanitize_email_html_with_policy;
 use ego_tree::NodeRef;
 use scraper::{ElementRef, Html, node::Node};
 use serde::{Deserialize, Serialize};
@@ -64,7 +64,11 @@ pub struct RenderTree {
 }
 
 pub fn render_tree_from_html(input: &str) -> RenderTree {
-    let sanitized = sanitize_email_html(input);
+    render_tree_from_html_with_policy(input, false)
+}
+
+pub fn render_tree_from_html_with_policy(input: &str, allow_remote_images: bool) -> RenderTree {
+    let sanitized = sanitize_email_html_with_policy(input, allow_remote_images);
     let mut nodes = html_nodes(&sanitized.html);
     if nodes.is_empty() {
         nodes.push(RenderNode::Paragraph(vec![RenderNode::Text(
@@ -499,6 +503,25 @@ fn main() {
         ));
         assert!(tree.nodes.iter().any(
             |node| matches!(node, RenderNode::Preformatted(value) if value.contains("    println!") && value.contains('\n'))
+        ));
+    }
+
+    #[test]
+    fn html_render_tree_respects_explicit_remote_image_allow_policy() {
+        let allowed = render_tree_from_html_with_policy(
+            r#"<p><img src="https://example.test/logo.png"></p>"#,
+            true,
+        );
+
+        assert!(!allowed.blocked_remote_images);
+        assert!(matches!(
+            &allowed.nodes[0],
+            RenderNode::Paragraph(nodes)
+                if matches!(
+                    nodes.first(),
+                    Some(RenderNode::Image(ImageSource::RemoteUrl(url)))
+                        if url == "https://example.test/logo.png"
+                )
         ));
     }
 

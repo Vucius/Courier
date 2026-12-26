@@ -20,7 +20,9 @@ use courier_proto::{
 };
 use courier_provider::oauth2_client_config;
 use courier_search::SearchIndex;
-use courier_security::classify_attachment;
+use courier_security::{
+    build_offline_sanitized_html_document, classify_attachment, validate_external_link,
+};
 use courier_storage::Storage;
 use courier_sync::{SyncReport, SyncScheduler};
 use oauth2::{
@@ -572,6 +574,10 @@ impl EngineRuntime {
                         email = %account.email,
                         "saved account configuration"
                     );
+                    if account.id.0 != "local-demo" {
+                        let _ = storage
+                            .set_account_enabled(&AccountId("local-demo".to_string()), false);
+                    }
                     self.publish_snapshot(storage);
                     let _ = self
                         .event_tx
@@ -1064,6 +1070,77 @@ impl EngineRuntime {
                 self.mark_attachment_downloading(storage, &attachment_id);
                 self.fetch_attachment(storage, &attachment_id).await;
             }
+            EngineCommand::OpenMessageInBrowser(message_id) => {
+                match storage.load_message_body(&message_id) {
+                    Ok(Some(body)) => {
+                        let html = build_offline_sanitized_html_document(&body.subject, &body.body);
+                        let previews_dir = self.config.data_dir.join("previews");
+                        let safe_name: String = message_id
+                            .0
+                            .chars()
+                            .map(|ch| {
+                                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                                    ch
+                                } else {
+                                    '-'
+                                }
+                            })
+                            .collect();
+                        let preview_path = previews_dir.join(format!("{safe_name}.html"));
+                        if let Err(error) = std::fs::create_dir_all(&previews_dir)
+                            .and_then(|_| std::fs::write(&preview_path, html))
+                        {
+                            let _ = self.event_tx.send(EngineEvent::Error(format!(
+                                "Failed to prepare safe HTML preview: {error}"
+                            )));
+                        } else if let Err(error) =
+                            open_with_system_default(&preview_path.to_string_lossy())
+                        {
+                            let _ = self.event_tx.send(EngineEvent::Error(format!(
+                                "Failed to open safe HTML preview in browser: {error}"
+                            )));
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = self.event_tx.send(EngineEvent::Error(format!(
+                            "Message not found: {}",
+                            message_id.0
+                        )));
+                    }
+                    Err(error) => {
+                        let _ = self.event_tx.send(EngineEvent::Error(error.to_string()));
+                    }
+                }
+            }
+            EngineCommand::OpenExternalLink(url) => match validate_external_link(&url) {
+                Ok(safe_url) => {
+                    if let Err(error) = open_with_system_default(&safe_url) {
+                        let _ = self.event_tx.send(EngineEvent::Error(format!(
+                            "Failed to open link in browser: {error}"
+                        )));
+                    }
+                }
+                Err(reason) => {
+                    let _ = self.event_tx.send(EngineEvent::Error(reason));
+                }
+            },
+            EngineCommand::SetSenderTrusted { sender, trusted } => {
+                match storage.set_sender_trusted(&sender, trusted) {
+                    Ok(_) => match storage.list_trusted_senders() {
+                        Ok(senders) => {
+                            let _ = self
+                                .event_tx
+                                .send(EngineEvent::TrustedSendersUpdated(senders));
+                        }
+                        Err(error) => {
+                            let _ = self.event_tx.send(EngineEvent::Error(error.to_string()));
+                        }
+                    },
+                    Err(error) => {
+                        let _ = self.event_tx.send(EngineEvent::Error(error.to_string()));
+                    }
+                }
+            }
             EngineCommand::Search(query) => {
                 let results = if query.trim().is_empty() {
                     storage.list_threads().unwrap_or_default()
@@ -1464,6 +1541,17 @@ impl EngineRuntime {
                 let _ = self
                     .event_tx
                     .send(EngineEvent::IdentitiesUpdated(identities));
+            }
+            Err(error) => {
+                let _ = self.event_tx.send(EngineEvent::Error(error.to_string()));
+            }
+        }
+
+        match storage.list_trusted_senders() {
+            Ok(senders) => {
+                let _ = self
+                    .event_tx
+                    .send(EngineEvent::TrustedSendersUpdated(senders));
             }
             Err(error) => {
                 let _ = self.event_tx.send(EngineEvent::Error(error.to_string()));

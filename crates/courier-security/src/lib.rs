@@ -43,6 +43,10 @@ pub struct SanitizedHtml {
 const BLOCKED_SENTINEL_PREFIX: &str = "__courier_blocked_remote_image_";
 
 pub fn sanitize_email_html(input: &str) -> SanitizedHtml {
+    sanitize_email_html_with_policy(input, false)
+}
+
+pub fn sanitize_email_html_with_policy(input: &str, allow_remote_images: bool) -> SanitizedHtml {
     let blocked_remote_images = Arc::new(AtomicBool::new(false));
     let blocked_flag = Arc::clone(&blocked_remote_images);
 
@@ -73,6 +77,7 @@ pub fn sanitize_email_html(input: &str) -> SanitizedHtml {
                 element,
                 attribute,
                 value,
+                allow_remote_images,
                 &blocked_flag,
                 &filter_sentinel_url,
             )
@@ -90,6 +95,73 @@ pub fn sanitize_email_html(input: &str) -> SanitizedHtml {
         html,
         blocked_remote_images: blocked_remote_images.load(Ordering::Relaxed),
     }
+}
+
+pub fn validate_external_link(url: &str) -> std::result::Result<String, String> {
+    let trimmed = trim_ascii_controls_and_space(url);
+    if trimmed.is_empty() {
+        return Err("Link URL is empty".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Link URL contains invalid control characters".to_string());
+    }
+    if has_scheme_ignore_ascii_case(trimmed, "http://")
+        || has_scheme_ignore_ascii_case(trimmed, "https://")
+        || has_scheme_ignore_ascii_case(trimmed, "mailto:")
+    {
+        Ok(trimmed.to_string())
+    } else {
+        Err("Only http://, https://, and mailto: links can be opened externally".to_string())
+    }
+}
+
+pub fn build_offline_sanitized_html_document(subject: &str, raw_html: &str) -> String {
+    let sanitized = sanitize_email_html(raw_html);
+    let safe_title = escape_html_text(if subject.trim().is_empty() {
+        "Courier Safe Preview"
+    } else {
+        subject.trim()
+    });
+    let remote_banner = if sanitized.blocked_remote_images {
+        "<div class=\"courier-banner\">Offline safe view: scripts and remote images are blocked.</div>"
+    } else {
+        "<div class=\"courier-banner\">Offline safe view: scripts and network requests are blocked.</div>"
+    };
+
+    format!(
+        "<!DOCTYPE html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+<meta charset=\"utf-8\">\n\
+<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';\">\n\
+<title>{safe_title}</title>\n\
+<style>\n\
+body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; line-height: 1.55; max-width: 860px; margin: 24px auto; padding: 0 20px; color: #1f2328; background: #ffffff; }}\n\
+.courier-banner {{ font-size: 12px; color: #57606a; background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 6px; padding: 8px 12px; margin-bottom: 16px; }}\n\
+table {{ border-collapse: collapse; max-width: 100%; }}\n\
+th, td {{ border: 1px solid #d0d7de; padding: 6px 10px; text-align: left; vertical-align: top; }}\n\
+th {{ background: #f6f8fa; }}\n\
+blockquote {{ margin: 8px 0; padding: 6px 12px; border-left: 3px solid #d0d7de; color: #57606a; }}\n\
+pre, code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: #f6f8fa; border-radius: 4px; }}\n\
+pre {{ padding: 10px 12px; overflow-x: auto; }}\n\
+img[data-courier-remote-image=\"blocked\"] {{ display: inline-block; padding: 2px 6px; border: 1px dashed #d0d7de; color: #57606a; font-size: 12px; }}\n\
+</style>\n\
+</head>\n\
+<body>\n\
+{remote_banner}\n\
+{}\n\
+</body>\n\
+</html>\n",
+        sanitized.html
+    )
+}
+
+fn escape_html_text(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 pub fn redact_email(value: &str) -> String {
@@ -159,6 +231,7 @@ fn filter_html_attribute<'u>(
     element: &str,
     attribute: &str,
     value: &'u str,
+    allow_remote_images: bool,
     blocked_remote_images: &AtomicBool,
     sentinel_url: &str,
 ) -> Option<Cow<'u, str>> {
@@ -180,6 +253,12 @@ fn filter_html_attribute<'u>(
                 return None;
             }
             if is_remote_image_url(trimmed) {
+                if allow_remote_images {
+                    if let Some(rest) = trimmed.strip_prefix("//") {
+                        return Some(Cow::Owned(format!("https://{rest}")));
+                    }
+                    return Some(Cow::Borrowed(trimmed));
+                }
                 blocked_remote_images.store(true, Ordering::Relaxed);
                 return Some(Cow::Owned(sentinel_url.to_string()));
             }
@@ -370,6 +449,40 @@ mod tests {
         assert_eq!(decision.risk, AttachmentRisk::Low);
         assert!(decision.can_open);
         assert!(decision.can_preview);
+    }
+
+    #[test]
+    fn sanitizer_policy_allows_remote_images_when_explicitly_enabled() {
+        let allowed = sanitize_email_html_with_policy(
+            r#"<script>alert(1)</script><img src="https://example.test/banner.png">"#,
+            true,
+        );
+
+        assert!(!allowed.blocked_remote_images);
+        assert!(!allowed.html.contains("script"));
+        assert!(allowed.html.contains("https://example.test/banner.png"));
+    }
+
+    #[test]
+    fn external_link_validation_and_offline_html_document() {
+        assert_eq!(
+            validate_external_link("  https://example.test/path  ").expect("https valid"),
+            "https://example.test/path"
+        );
+        assert!(validate_external_link("mailto:team@example.test").is_ok());
+        assert!(validate_external_link("javascript:alert(1)").is_err());
+        assert!(validate_external_link("file:///etc/hosts").is_err());
+
+        let doc = build_offline_sanitized_html_document(
+            "Invoice <2026>",
+            r#"<script>alert(1)</script><p>Total: $10</p><img src="https://example.test/t.gif">"#,
+        );
+        assert!(doc.contains("Content-Security-Policy"));
+        assert!(doc.contains("default-src 'none'"));
+        assert!(doc.contains("<title>Invoice &lt;2026&gt;</title>"));
+        assert!(!doc.contains("<script"));
+        assert!(!doc.contains("https://example.test/t.gif"));
+        assert!(doc.contains("data-courier-remote-image=\"blocked\""));
     }
 
     #[test]
