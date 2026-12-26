@@ -333,6 +333,7 @@ pub(crate) async fn fetch_imap_delta(
             uid_validity,
             last_uid: last_uid.max(highest_seen_uid),
             highest_modseq,
+            sync_state: cursor.sync_state,
         },
         messages,
         deleted_messages: Vec::new(),

@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
 
     steps:
       - name: Checkout
@@ -81,6 +81,16 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: courier-ui-linux
+          path: |
+            target/release/courier-ui
+            target/release/package/**
+          if-no-files-found: error
+
+      - name: Upload release binary (macOS)
+        if: matrix.os == 'macos-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: courier-ui-macos
           path: |
             target/release/courier-ui
             target/release/package/**

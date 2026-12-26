@@ -206,9 +206,12 @@ fn is_hidden_element(element: ElementRef<'_>) -> bool {
         return true;
     }
     let class = element.value().attr("class").unwrap_or_default();
-    class
-        .split_whitespace()
-        .any(|name| matches!(name, "hidden" | "sr-only" | "visually-hidden" | "MsoHidden"))
+    class.split_whitespace().any(|name| {
+        matches!(
+            name,
+            "hidden" | "sr-only" | "visually-hidden" | "MsoHidden" | "preheader"
+        )
+    })
 }
 
 fn is_quote_container(element: ElementRef<'_>) -> bool {
