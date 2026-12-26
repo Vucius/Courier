@@ -79,6 +79,23 @@ if ($manifestText.Contains("pending-")) {
 if ($appToml.Contains("00000000-0000-0000-0000-000000000000")) {
     throw "courier.app.toml still contains an all-zero Windows upgrade_code placeholder"
 }
+if ($installerToml.Contains("00000000-0000-0000-0000-000000000000")) {
+    throw "courier.installers.toml still contains an all-zero Windows upgrade_code placeholder"
+}
+
+function Read-StringValue($content, $name) {
+    $match = [regex]::Match($content, "(?m)^\s*$name\s*=\s*`"([^`"]+)`"\s*$")
+    if (-not $match.Success) {
+        throw "Unable to read $name"
+    }
+    $match.Groups[1].Value
+}
+
+$appUpgradeCode = Read-StringValue $appToml "upgrade_code"
+$installerUpgradeCode = Read-StringValue $installerToml "upgrade_code"
+if ($appUpgradeCode -ne $installerUpgradeCode) {
+    throw "Windows upgrade_code mismatch between courier.app.toml ($appUpgradeCode) and courier.installers.toml ($installerUpgradeCode)"
+}
 
 foreach ($needle in @(
     "preserve_user_data_on_uninstall = true",

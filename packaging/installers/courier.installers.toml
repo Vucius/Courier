@@ -15,7 +15,7 @@ format = "msi"
 toolchain = "wix"
 builder = "wix build"
 artifact_name = "Courier-Setup-${version}-x64.msi"
-upgrade_code = "00000000-0000-0000-0000-000000000000"
+upgrade_code = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
 install_scope = "perUser"
 icon = "packaging/icons/courier.ico"
 
