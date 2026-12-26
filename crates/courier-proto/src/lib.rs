@@ -72,6 +72,8 @@ pub struct AccountConfig {
     pub smtp_host: String,
     pub smtp_port: u16,
     pub auth_type: AuthType,
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +86,8 @@ pub struct AccountState {
     pub smtp_host: String,
     pub smtp_port: u16,
     pub auth_type: AuthType,
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
     pub enabled: bool,
 }
 

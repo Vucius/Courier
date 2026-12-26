@@ -128,6 +128,9 @@ impl Storage {
         if ensure_accounts_enabled_column(&connection)? {
             compatibility_steps.push("accounts.enabled".to_string());
         }
+        if ensure_accounts_oauth_client_id_column(&connection)? {
+            compatibility_steps.push("accounts.oauth_client_id".to_string());
+        }
         compatibility_steps.extend(ensure_attachment_metadata_columns(&connection)?);
         compatibility_steps.extend(ensure_tasks_retry_columns(&connection)?);
         if ensure_fts5_trigram_index(&mut connection)? {
@@ -174,12 +177,18 @@ impl Storage {
 
     pub fn upsert_account_config(&self, account: &AccountConfig) -> Result<()> {
         let connection = self.connection()?;
+        let oauth_client_id = account
+            .oauth_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
         connection.execute(
             r#"
             INSERT INTO accounts (
-                id, email, provider, imap_host, imap_port, smtp_host, smtp_port, auth_type, enabled, created_at
+                id, email, provider, imap_host, imap_port, smtp_host, smtp_port, auth_type, oauth_client_id, enabled, created_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, unixepoch())
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, unixepoch())
             ON CONFLICT(id) DO UPDATE SET
                 email = excluded.email,
                 provider = excluded.provider,
@@ -187,7 +196,8 @@ impl Storage {
                 imap_port = excluded.imap_port,
                 smtp_host = excluded.smtp_host,
                 smtp_port = excluded.smtp_port,
-                auth_type = excluded.auth_type
+                auth_type = excluded.auth_type,
+                oauth_client_id = excluded.oauth_client_id
             "#,
             params![
                 account.id.0,
@@ -198,6 +208,7 @@ impl Storage {
                 account.smtp_host,
                 i64::from(account.smtp_port),
                 auth_type_to_str(&account.auth_type),
+                oauth_client_id,
             ],
         )?;
         self.ensure_standard_mailboxes(&account.id)
@@ -261,7 +272,7 @@ impl Storage {
         let connection = self.connection()?;
         let mut statement = connection.prepare(
             r#"
-            SELECT id, email, provider, imap_host, imap_port, smtp_host, smtp_port, auth_type, enabled
+            SELECT id, email, provider, imap_host, imap_port, smtp_host, smtp_port, auth_type, oauth_client_id, enabled
             FROM accounts
             ORDER BY email COLLATE NOCASE, id
             "#,
@@ -278,7 +289,8 @@ impl Storage {
                 smtp_host: row.get(5)?,
                 smtp_port: non_negative_u32(row.get::<_, i64>(6)?).min(u16::MAX.into()) as u16,
                 auth_type: auth_type_from_str(&auth_type),
-                enabled: row.get::<_, i64>(8)? != 0,
+                oauth_client_id: row.get(8)?,
+                enabled: row.get::<_, i64>(9)? != 0,
             })
         })?;
 
@@ -2365,6 +2377,14 @@ fn ensure_accounts_enabled_column(connection: &Connection) -> Result<bool> {
     Ok(false)
 }
 
+fn ensure_accounts_oauth_client_id_column(connection: &Connection) -> Result<bool> {
+    if !table_has_column(connection, "accounts", "oauth_client_id")? {
+        connection.execute("ALTER TABLE accounts ADD COLUMN oauth_client_id TEXT", [])?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn ensure_attachment_metadata_columns(connection: &Connection) -> Result<Vec<String>> {
     let mut added = Vec::new();
     if !table_has_column(connection, "attachments", "content_id")? {
@@ -2881,6 +2901,7 @@ mod tests {
             smtp_host: "smtp.example.test".to_string(),
             smtp_port: 587,
             auth_type: AuthType::Password,
+            oauth_client_id: Some("custom-byoc-client-id".to_string()),
         };
 
         storage
@@ -2906,6 +2927,10 @@ mod tests {
         assert_eq!(accounts[0].imap_port, 993);
         assert_eq!(accounts[0].smtp_host, "smtp.example.test");
         assert_eq!(accounts[0].smtp_port, 587);
+        assert_eq!(
+            accounts[0].oauth_client_id.as_deref(),
+            Some("custom-byoc-client-id")
+        );
         assert!(accounts[0].enabled);
 
         let mailboxes = storage.list_mailboxes().expect("list mailboxes");

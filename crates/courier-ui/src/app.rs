@@ -71,6 +71,8 @@ pub enum Message {
     AccountSmtpHostChanged(String),
     AccountSmtpPortChanged(String),
     AccountPasswordChanged(String),
+    AccountAuthTypeChanged(AuthType),
+    AccountOAuthClientIdChanged(String),
     AccountManualConfigToggled(bool),
     SaveAccount,
     TestAccountConnection,
@@ -149,6 +151,8 @@ pub struct App {
     account_smtp_host: String,
     account_smtp_port: String,
     account_password: String,
+    account_auth_type: Option<AuthType>,
+    account_oauth_client_id: String,
     account_manual_config: bool,
     identity_name: String,
     identity_email: String,
@@ -208,6 +212,8 @@ pub fn init() -> (App, Task<Message>) {
         account_smtp_host: String::new(),
         account_smtp_port: "587".to_string(),
         account_password: String::new(),
+        account_auth_type: None,
+        account_oauth_client_id: String::new(),
         account_manual_config: false,
         identity_name: String::new(),
         identity_email: String::new(),
@@ -817,6 +823,14 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.account_password = value;
             Task::none()
         }
+        Message::AccountAuthTypeChanged(auth_type) => {
+            app.account_auth_type = Some(auth_type);
+            Task::none()
+        }
+        Message::AccountOAuthClientIdChanged(value) => {
+            app.account_oauth_client_id = value;
+            Task::none()
+        }
         Message::AccountManualConfigToggled(value) => {
             app.account_manual_config = value;
             if provider_defaults_for_email(&app.account_email).is_some() {
@@ -835,12 +849,12 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 };
                 Task::perform(
                     async move {
-                        let _ = engine.send(EngineCommand::SaveAccount(account)).await;
                         if let Some(secret) = password_secret {
                             let _ = engine
                                 .send(EngineCommand::SaveCredentialSecret(secret))
                                 .await;
                         }
+                        let _ = engine.send(EngineCommand::SaveAccount(account)).await;
                     },
                     |_| Message::SyncQueued,
                 )
@@ -896,7 +910,6 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                     .as_ref()
                     .map(|defaults| {
                         account.provider != defaults.provider
-                            || account.auth_type != defaults.auth_type
                             || !endpoint_matches_or_is_stale_guess(
                                 &account.imap_host,
                                 account.imap_port,
@@ -915,6 +928,8 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 app.account_email = account.email;
                 app.account_imap_host = account.imap_host;
                 app.account_imap_port = account.imap_port.to_string();
+                app.account_auth_type = Some(account.auth_type);
+                app.account_oauth_client_id = account.oauth_client_id.unwrap_or_default();
                 app.account_manual_config = manual_config;
                 if !app.account_manual_config {
                     apply_smart_account_defaults(app);
@@ -1396,12 +1411,14 @@ fn close_account_window(app: &mut App) -> Task<Message> {
 
 fn account_settings_window(app: &App) -> Element<'_, Message> {
     let defaults = provider_defaults_for_email(&app.account_email);
+    let use_defaults = defaults.is_some() && !app.account_manual_config;
+    let provider_kind = selected_account_provider(app, defaults.as_ref(), use_defaults);
     let provider_label = defaults
         .as_ref()
         .map(|defaults| defaults.label)
         .or_else(|| edited_account(app).map(|account| provider_name(&account.provider)))
         .unwrap_or("Custom IMAP/SMTP");
-    let auth_type = selected_account_auth_type(app, defaults.as_ref());
+    let auth_type = selected_account_auth_type(app, &provider_kind, defaults.as_ref());
     let smart_config_active = defaults.is_some();
     let editing_account_enabled = edited_account(app).map(|account| account.enabled);
 
@@ -1411,10 +1428,12 @@ fn account_settings_window(app: &App) -> Element<'_, Message> {
             editing_account_id: app.editing_account_id.as_ref(),
             editing_account_enabled,
             email: &app.account_email,
+            provider_kind,
             provider_label,
             smart_config_active,
             manual_config: app.account_manual_config,
             auth_type,
+            oauth_client_id: &app.account_oauth_client_id,
             imap_host: &app.account_imap_host,
             imap_port: &app.account_imap_port,
             smtp_host: &app.account_smtp_host,
@@ -2452,7 +2471,7 @@ fn account_config_from_form(app: &App) -> Result<AccountConfig, String> {
     let defaults = provider_defaults_for_email(email);
     let use_defaults = defaults.is_some() && !app.account_manual_config;
     let provider = selected_account_provider(app, defaults.as_ref(), use_defaults);
-    let auth_type = selected_account_auth_type(app, defaults.as_ref());
+    let auth_type = selected_account_auth_type(app, &provider, defaults.as_ref());
 
     let (imap_host, imap_port, smtp_host, smtp_port) = if use_defaults {
         let defaults = defaults.as_ref().expect("checked above");
@@ -2479,6 +2498,13 @@ fn account_config_from_form(app: &App) -> Result<AccountConfig, String> {
         )
     };
 
+    let oauth_client_id = if matches!(auth_type, AuthType::OAuth2) {
+        let trimmed = app.account_oauth_client_id.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    } else {
+        None
+    };
+
     Ok(AccountConfig {
         id: app
             .editing_account_id
@@ -2491,6 +2517,7 @@ fn account_config_from_form(app: &App) -> Result<AccountConfig, String> {
         smtp_host,
         smtp_port,
         auth_type,
+        oauth_client_id,
     })
 }
 
@@ -2553,6 +2580,8 @@ fn reset_account_form(app: &mut App) {
     app.account_smtp_host.clear();
     app.account_smtp_port = "587".to_string();
     app.account_password.clear();
+    app.account_auth_type = None;
+    app.account_oauth_client_id.clear();
     app.account_manual_config = false;
     app.identity_name.clear();
     app.identity_email.clear();
@@ -2653,7 +2682,7 @@ fn provider_defaults_for_email(email: &str) -> Option<MailProviderDefaults> {
         "gmail.com" | "googlemail.com" => Some(MailProviderDefaults {
             label: "Gmail",
             provider: ProviderKind::Gmail,
-            auth_type: AuthType::OAuth2,
+            auth_type: AuthType::Password,
             imap_host: "imap.gmail.com",
             imap_port: 993,
             smtp_host: "smtp.gmail.com",
@@ -2708,14 +2737,26 @@ fn selected_account_provider(
         .unwrap_or(ProviderKind::GenericImap)
 }
 
-fn selected_account_auth_type(app: &App, defaults: Option<&MailProviderDefaults>) -> AuthType {
-    if let Some(defaults) = defaults.filter(|_| !app.account_manual_config) {
-        return defaults.auth_type.clone();
+fn selected_account_auth_type(
+    app: &App,
+    provider: &ProviderKind,
+    defaults: Option<&MailProviderDefaults>,
+) -> AuthType {
+    match provider {
+        ProviderKind::Outlook => AuthType::OAuth2,
+        ProviderKind::Gmail => app
+            .account_auth_type
+            .clone()
+            .or_else(|| edited_account(app).map(|account| account.auth_type.clone()))
+            .or_else(|| defaults.map(|defaults| defaults.auth_type.clone()))
+            .unwrap_or(AuthType::Password),
+        ProviderKind::GenericImap => AuthType::Password,
+        ProviderKind::Jmap => app
+            .account_auth_type
+            .clone()
+            .or_else(|| edited_account(app).map(|account| account.auth_type.clone()))
+            .unwrap_or(AuthType::Password),
     }
-
-    edited_account(app)
-        .map(|account| account.auth_type.clone())
-        .unwrap_or(AuthType::Password)
 }
 
 fn account_domain(email: &str) -> Option<String> {

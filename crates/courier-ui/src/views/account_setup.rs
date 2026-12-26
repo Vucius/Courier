@@ -1,4 +1,4 @@
-use courier_proto::{AccountId, AuthType, IdentitySummary};
+use courier_proto::{AccountId, AuthType, IdentitySummary, ProviderKind};
 use iced::widget::{button, checkbox, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length};
 
@@ -9,10 +9,12 @@ pub struct AccountSetupViewState<'a> {
     pub editing_account_id: Option<&'a AccountId>,
     pub editing_account_enabled: Option<bool>,
     pub email: &'a str,
+    pub provider_kind: ProviderKind,
     pub provider_label: &'a str,
     pub smart_config_active: bool,
     pub manual_config: bool,
     pub auth_type: AuthType,
+    pub oauth_client_id: &'a str,
     pub imap_host: &'a str,
     pub imap_port: &'a str,
     pub smtp_host: &'a str,
@@ -66,17 +68,48 @@ pub fn view<'a>(state: AccountSetupViewState<'a>) -> Element<'a, Message> {
         content = content.push(automatic_config_notice(&state));
     }
 
+    if matches!(state.provider_kind, ProviderKind::Gmail) {
+        content = content.push(auth_mode_selector(&state.auth_type));
+    }
+
     if matches!(&state.auth_type, AuthType::Password) {
-        content = content.push(crate::components::form::labeled_input(
+        let placeholder = if matches!(state.provider_kind, ProviderKind::Gmail) {
+            "Enter 16-character Google App Password"
+        } else {
+            "Enter or replace the mailbox password"
+        };
+        content = content.push(crate::components::form::labeled_password_input(
             "Password",
-            "Enter or replace the mailbox password",
+            placeholder,
             state.password,
             Message::AccountPasswordChanged,
         ));
+        if matches!(state.provider_kind, ProviderKind::Gmail) {
+            content = content.push(crate::components::notice::inline(
+                crate::components::notice::NoticeKind::Info,
+                "Gmail App Password connects directly via IMAP/SMTP with no Google Cloud setup (enable 2-Step Verification and generate an App Password in your Google Account). Or switch to OAuth2 (BYOC) above.",
+            ));
+        }
     } else {
+        let client_id_placeholder = if matches!(state.provider_kind, ProviderKind::Gmail) {
+            "Your Google OAuth2 Desktop Client ID (BYOC)"
+        } else {
+            "Optional custom Client ID (leave blank for built-in Outlook ID)"
+        };
+        content = content.push(crate::components::form::labeled_input(
+            "Client ID",
+            client_id_placeholder,
+            state.oauth_client_id,
+            Message::AccountOAuthClientIdChanged,
+        ));
+        let oauth_notice = if matches!(state.provider_kind, ProviderKind::Gmail) {
+            "Gmail OAuth2 uses loopback PKCE + OS Keyring with your own Google Desktop Client ID (BYOC). Save the account first, then click OAuth2 below to sign in."
+        } else {
+            "This provider uses secure OAuth2 sign-in (loopback PKCE + OS Keyring). Save the account, then click OAuth2 below if authorization is required."
+        };
         content = content.push(crate::components::notice::inline(
             crate::components::notice::NoticeKind::Info,
-            "This provider uses secure OAuth2 sign-in. Save the account, then choose OAuth2 from the account card if authorization is required.",
+            oauth_notice,
         ));
     }
 
@@ -205,6 +238,45 @@ fn manual_config_toggle<'a>(manual_config: bool) -> Element<'a, Message> {
     )
     .padding([6, 12])
     .width(Length::Fill)
+    .into()
+}
+
+fn auth_mode_selector<'a>(current: &AuthType) -> Element<'a, Message> {
+    let app_password_active = matches!(current, AuthType::Password);
+    let password_btn = if app_password_active {
+        crate::components::action_bar::button_primary(
+            "App Password",
+            Message::AccountAuthTypeChanged(AuthType::Password),
+        )
+    } else {
+        crate::components::action_bar::button_toolbar(
+            "App Password",
+            Message::AccountAuthTypeChanged(AuthType::Password),
+        )
+    };
+    let oauth_btn = if !app_password_active {
+        crate::components::action_bar::button_primary(
+            "OAuth2 (BYOC)",
+            Message::AccountAuthTypeChanged(AuthType::OAuth2),
+        )
+    } else {
+        crate::components::action_bar::button_toolbar(
+            "OAuth2 (BYOC)",
+            Message::AccountAuthTypeChanged(AuthType::OAuth2),
+        )
+    };
+
+    row![
+        text("Auth")
+            .size(12)
+            .color(crate::theme::TEXT_MUTED)
+            .width(Length::Fixed(64.0)),
+        password_btn,
+        oauth_btn,
+    ]
+    .spacing(8)
+    .padding([6, 10])
+    .align_y(Alignment::Center)
     .into()
 }
 
