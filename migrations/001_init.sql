@@ -131,3 +131,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     retry_count INTEGER NOT NULL DEFAULT 0,
     last_error  TEXT
 );
+
+CREATE TABLE IF NOT EXISTS trusted_senders (
+    sender_email TEXT PRIMARY KEY,
+    created_at   INTEGER NOT NULL
+);

@@ -387,6 +387,12 @@ pub enum EngineCommand {
     SetNotificationsQuietFor(i64),
     ListConflicts,
     ResolveConflict(MessageId, ConflictResolution),
+    OpenMessageInBrowser(MessageId),
+    OpenExternalLink(String),
+    SetSenderTrusted {
+        sender: String,
+        trusted: bool,
+    },
     Search(String),
 }
 
@@ -395,6 +401,7 @@ pub enum EngineEvent {
     Ready,
     AccountsUpdated(Vec<AccountState>),
     IdentitiesUpdated(Vec<IdentitySummary>),
+    TrustedSendersUpdated(Vec<String>),
     IdentitySaved(IdentitySummary),
     MailboxesUpdated(Vec<MailboxSummary>),
     AccountSaved(AccountSummary),
