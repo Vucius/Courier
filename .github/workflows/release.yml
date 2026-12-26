@@ -107,7 +107,7 @@ jobs:
             choco install -y imagemagick
           }
           if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
-            dotnet tool install --global wix
+            dotnet tool install --global wix --version 5.0.2
           }
           $dotnetTools = Join-Path $env:USERPROFILE ".dotnet/tools"
           if (Test-Path -LiteralPath $dotnetTools) {
