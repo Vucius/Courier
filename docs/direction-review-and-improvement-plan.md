@@ -86,7 +86,7 @@
   - 不引入 `lindera-sqlite` 或 `Tantivy` 等重型分词/索引依赖，坚守单二进制轻量与单 SQLite 存储边界。
 - [ ] **按桌面客户端真实使用优先级打磨协议适配器**：
   1. **Generic IMAP/SMTP（第一优先级，已完成 M1 核心闭环）**：已完成 `courier-adapter` 的 `tls.rs`/`imap.rs` 拆分、真实 `INTERNALDATE`/`Date` 时间戳与 RFC 5322 `References`/`In-Reply-To` 会话归并、窗口化分批首次同步与 `BODY.PEEK[]`、`UID SEARCH`+`FLAGS` 双向已读/远程 `EXPUNGE` 对账、`BODYSTRUCTURE` 按需附件拉取、`IMAP IDLE` 后台监听及 `courier-app` 异步非阻塞同步解耦；
-  2. **Gmail / Outlook（第二优先级，务实打通）**：不做高成本商业合规上架审计（如 Google CASA），通过支持 **应用专用密码（App Password）+ BYOC（用户自填 `client_id` / 环境变量）** + loopback PKCE + 系统钥匙串安全存储，确保主流邮箱日常可用；
+  2. **Gmail / Outlook（第二优先级，已完成 M2 务实打通）**：不做高成本商业合规上架审计（如 Google CASA），已在协议层与账号设置 UI 中支持 **Gmail 应用专用密码（App Password）+ BYOC（用户自填 `client_id` 持久化 / 环境变量）**、Google 离线授权参数（`access_type=offline&prompt=consent`）、密码框掩码与鉴权错误引导；
   3. **JMAP（第三优先级）**：在主流 IMAP/SMTP 与 Gmail/Outlook 路径稳定后，再补全 `JmapRemote` 的 `queryChanges`、发信与写回语义。
 
 ### P2：纯原生阅读器深化（坚守「去浏览器化」初心）

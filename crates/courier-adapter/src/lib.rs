@@ -418,7 +418,10 @@ impl ProtocolConnectionPlan {
     }
 
     pub fn requires_oauth2(&self) -> bool {
-        !self.capabilities.supports_password && self.capabilities.supports_oauth2
+        self.credential_refs
+            .iter()
+            .any(|reference| matches!(reference.kind, CredentialKind::OAuthAccessToken))
+            || (!self.capabilities.supports_password && self.capabilities.supports_oauth2)
     }
 }
 
@@ -2559,17 +2562,30 @@ mod tests {
     }
 
     #[test]
-    fn gmail_plan_requires_oauth2() {
-        let mut account = account_config(ProviderKind::Gmail);
-        account.auth_type = AuthType::OAuth2;
-        let plan = ProtocolConnectionPlan::from_account(&account).expect("gmail plan");
+    fn gmail_plan_supports_app_password_and_oauth2() {
+        let mut oauth_account = account_config(ProviderKind::Gmail);
+        oauth_account.auth_type = AuthType::OAuth2;
+        let oauth_plan = ProtocolConnectionPlan::from_account(&oauth_account).expect("gmail oauth");
 
-        assert!(matches!(plan.transport, ProtocolTransport::GmailImapSmtp));
-        assert!(plan.requires_oauth2());
+        assert!(matches!(
+            oauth_plan.transport,
+            ProtocolTransport::GmailImapSmtp
+        ));
+        assert!(oauth_plan.requires_oauth2());
         assert_eq!(
-            plan.imap_endpoint.as_ref().expect("gmail imap").host,
+            oauth_plan.imap_endpoint.as_ref().expect("gmail imap").host,
             "imap.gmail.com"
         );
+
+        let mut app_password_account = account_config(ProviderKind::Gmail);
+        app_password_account.auth_type = AuthType::Password;
+        let pw_plan =
+            ProtocolConnectionPlan::from_account(&app_password_account).expect("gmail app pw");
+        assert!(matches!(
+            pw_plan.transport,
+            ProtocolTransport::GmailImapSmtp
+        ));
+        assert!(!pw_plan.requires_oauth2());
     }
 
     #[test]
@@ -2735,6 +2751,7 @@ mod tests {
             smtp_host: "smtp.example.test".to_string(),
             smtp_port: 587,
             auth_type: AuthType::Password,
+            oauth_client_id: None,
         }
     }
 }

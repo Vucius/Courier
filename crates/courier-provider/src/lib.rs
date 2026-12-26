@@ -64,14 +64,17 @@ impl ProviderCapabilities {
         Self {
             provider: ProviderKind::Gmail,
             supports_oauth2: true,
-            supports_password: false,
+            supports_password: true,
             supports_idle: true,
             supports_labels: true,
             supports_jmap: false,
             supports_smtp: true,
             supports_move: true,
             supports_delete: true,
-            auth_mechanisms: vec![AuthMechanism::OAuth2AuthorizationCode],
+            auth_mechanisms: vec![
+                AuthMechanism::OAuth2AuthorizationCode,
+                AuthMechanism::Password,
+            ],
             imap_endpoint: Some(ProviderEndpoint {
                 host: "imap.gmail.com".to_string(),
                 port: 993,
@@ -189,14 +192,18 @@ pub fn oauth2_client_config(
 
 pub fn authorization_url(config: &OAuth2ClientConfig, state: &str) -> String {
     let scopes = config.scopes.join(" ");
-    format!(
+    let mut url = format!(
         "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}",
         config.auth_url,
         encode_query_component(&config.client_id),
         encode_query_component(&config.redirect_uri),
         encode_query_component(&scopes),
         encode_query_component(state),
-    )
+    );
+    if matches!(config.provider, ProviderKind::Gmail) {
+        url.push_str("&access_type=offline&prompt=consent");
+    }
+    url
 }
 
 fn encode_query_component(value: &str) -> String {
@@ -221,9 +228,13 @@ mod tests {
     fn provider_defaults_capture_auth_and_transport_shape() {
         let gmail = capabilities_for(&ProviderKind::Gmail);
         assert!(gmail.supports_oauth2);
-        assert!(!gmail.supports_password);
+        assert!(gmail.supports_password);
         assert!(gmail.imap_endpoint.is_some());
         assert!(gmail.smtp_endpoint.is_some());
+
+        let outlook = capabilities_for(&ProviderKind::Outlook);
+        assert!(outlook.supports_oauth2);
+        assert!(!outlook.supports_password);
 
         let generic = capabilities_for(&ProviderKind::GenericImap);
         assert!(generic.supports_password);
@@ -243,5 +254,21 @@ mod tests {
         assert!(url.contains("client_id=client%20id"));
         assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A48176%2Fcallback"));
         assert!(url.contains("state=state%20value"));
+        assert!(url.contains("access_type=offline"));
+        assert!(url.contains("prompt=consent"));
+    }
+
+    #[test]
+    fn oauth2_client_id_resolution_supports_byoc_and_rejects_placeholder() {
+        assert_eq!(
+            oauth_providers::resolve_client_id(&ProviderKind::Gmail, Some("  my-gmail-client  "))
+                .expect("byoc gmail client id"),
+            "my-gmail-client"
+        );
+        assert!(
+            oauth_providers::resolve_client_id(&ProviderKind::Gmail, Some("configure-client-id"))
+                .is_err()
+        );
+        assert!(oauth_providers::resolve_client_id(&ProviderKind::Outlook, None).is_ok());
     }
 }

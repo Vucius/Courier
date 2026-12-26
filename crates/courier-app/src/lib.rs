@@ -1295,7 +1295,10 @@ impl EngineRuntime {
             .find(|account| account.id == account_id)
             .ok_or_else(|| format!("Account not found: {}", account_id.0))?;
         let redirect_uri = "http://127.0.0.1:48176/oauth/callback";
-        let client_id = courier_provider::oauth_providers::get_client_id(&account.provider);
+        let client_id = courier_provider::oauth_providers::resolve_client_id(
+            &account.provider,
+            account.oauth_client_id.as_deref(),
+        )?;
         let config = oauth2_client_config(&account.provider, client_id, redirect_uri)
             .ok_or_else(|| "OAuth2 is not configured for this provider".to_string())?;
         if config.auth_url.is_empty() {
@@ -1307,6 +1310,11 @@ impl EngineRuntime {
         let mut authorization = client
             .authorize_url(|| CsrfToken::new(state.clone()))
             .set_pkce_challenge(pkce_challenge);
+        if matches!(account.provider, ProviderKind::Gmail) {
+            authorization = authorization
+                .add_extra_param("access_type", "offline")
+                .add_extra_param("prompt", "consent");
+        }
         for scope in &config.scopes {
             authorization = authorization.add_scope(Scope::new(scope.clone()));
         }
@@ -1500,7 +1508,10 @@ async fn refresh_oauth2_if_needed_for_storage(
     }
 
     let redirect_uri = "http://127.0.0.1:48176/oauth/callback";
-    let client_id = courier_provider::oauth_providers::get_client_id(&account.provider);
+    let client_id = courier_provider::oauth_providers::resolve_client_id(
+        &account.provider,
+        account.oauth_client_id.as_deref(),
+    )?;
     let config = oauth2_client_config(&account.provider, client_id, redirect_uri)
         .ok_or_else(|| "OAuth2 is not configured for this provider".to_string())?;
     if config.token_url.is_empty() {
@@ -1627,6 +1638,7 @@ fn account_config(account: AccountState) -> AccountConfig {
         smtp_host: account.smtp_host,
         smtp_port: account.smtp_port,
         auth_type: account.auth_type,
+        oauth_client_id: account.oauth_client_id,
     }
 }
 
@@ -1770,8 +1782,21 @@ fn endpoint_probe_label(endpoint: &EndpointCheckResult) -> String {
 
 fn sync_error_message(message: &str) -> String {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("oauth") {
-        "OAuth2 required".to_string()
+    if lower.contains("invalid_grant")
+        || lower.contains("refresh token")
+        || (lower.contains("oauth") && lower.contains("expired"))
+    {
+        "OAuth2 authorization expired; sign in again from Account Settings".to_string()
+    } else if lower.contains("client id")
+        || lower.contains("configure-client-id")
+        || lower.contains("byoc")
+    {
+        "OAuth2 Client ID required; configure it in Account Settings or use an App Password"
+            .to_string()
+    } else if lower.contains("application-specific password") || lower.contains("app password") {
+        "Gmail requires an App Password (or OAuth2 sign-in)".to_string()
+    } else if lower.contains("oauth") {
+        "OAuth2 required; sign in from Account Settings".to_string()
     } else if lower.contains("auth")
         || lower.contains("login")
         || lower.contains("credential")

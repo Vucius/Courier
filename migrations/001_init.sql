@@ -6,9 +6,10 @@ CREATE TABLE IF NOT EXISTS accounts (
     imap_port   INTEGER NOT NULL DEFAULT 993,
     smtp_host   TEXT NOT NULL,
     smtp_port   INTEGER NOT NULL DEFAULT 587,
-    auth_type   TEXT NOT NULL,
-    enabled     INTEGER NOT NULL DEFAULT 1,
-    created_at  INTEGER NOT NULL
+    auth_type       TEXT NOT NULL,
+    oauth_client_id TEXT,
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    created_at      INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS mailboxes (
