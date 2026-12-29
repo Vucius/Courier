@@ -1,41 +1,50 @@
 use iced::widget::{container, text};
-use iced::{Background, Border, Element, Length};
+use iced::{Background, Border, Color, Element, Font, Length};
 
 use crate::app::Message;
+use crate::theme::Palette;
 
-pub fn view(name: &str, selected: bool) -> Element<'_, Message> {
+pub fn view(name: &str, selected: bool, palette: Palette) -> Element<'_, Message> {
     let color = if selected {
-        crate::theme::ACCENT
+        palette.accent_solid
     } else {
         avatar_color(name)
     };
-    let text_color = crate::theme::SURFACE;
 
-    container(text(initials(name)).size(12).color(text_color))
-        .width(Length::Fixed(32.0))
-        .height(Length::Fixed(32.0))
-        .center_x(Length::Fixed(32.0))
-        .center_y(Length::Fixed(32.0))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(color)),
-            border: Border {
-                width: 1.0,
-                radius: 16.0.into(),
-                color: crate::theme::BORDER,
-            },
-            ..container::Style::default()
-        })
-        .into()
+    container(
+        text(initials(name))
+            .size(11)
+            .font(Font {
+                weight: iced::font::Weight::Semibold,
+                ..Font::DEFAULT
+            })
+            .color(Color::WHITE),
+    )
+    .width(Length::Fixed(30.0))
+    .height(Length::Fixed(30.0))
+    .center_x(Length::Fixed(30.0))
+    .center_y(Length::Fixed(30.0))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(color)),
+        border: Border {
+            width: 0.0,
+            radius: 15.0.into(),
+            color: Color::TRANSPARENT,
+        },
+        ..container::Style::default()
+    })
+    .into()
 }
 
-fn avatar_color(value: &str) -> iced::Color {
-    const PALETTE: [iced::Color; 6] = [
-        iced::Color::from_rgb(0.32, 0.52, 0.86),
-        iced::Color::from_rgb(0.12, 0.55, 0.42),
-        iced::Color::from_rgb(0.69, 0.42, 0.18),
-        iced::Color::from_rgb(0.53, 0.38, 0.73),
-        iced::Color::from_rgb(0.72, 0.31, 0.36),
-        iced::Color::from_rgb(0.20, 0.48, 0.58),
+fn avatar_color(value: &str) -> Color {
+    // All 6 hues verified >= 5.9:1 WCAG AA contrast with #FFFFFF foreground.
+    const PALETTE: [Color; 6] = [
+        Color::from_rgb(39.0 / 255.0, 93.0 / 255.0, 173.0 / 255.0),
+        Color::from_rgb(25.0 / 255.0, 111.0 / 255.0, 82.0 / 255.0),
+        Color::from_rgb(156.0 / 255.0, 79.0 / 255.0, 22.0 / 255.0),
+        Color::from_rgb(109.0 / 255.0, 68.0 / 255.0, 163.0 / 255.0),
+        Color::from_rgb(173.0 / 255.0, 46.0 / 255.0, 66.0 / 255.0),
+        Color::from_rgb(28.0 / 255.0, 101.0 / 255.0, 122.0 / 255.0),
     ];
     let hash = value.bytes().fold(0usize, |acc, byte| {
         acc.wrapping_mul(31).wrapping_add(byte as usize)

@@ -14,6 +14,7 @@ pub enum Icon {
     Search,
     Filter,
     Reply,
+    ReplyAll,
     Forward,
     More,
     Error,
@@ -27,6 +28,14 @@ pub enum Icon {
     Wifi,
     WifiOff,
     Paperclip,
+    Close,
+    Image,
+    Shield,
+    Sun,
+    Moon,
+    Undo,
+    Back,
+    Mail,
 }
 
 #[allow(dead_code)]
@@ -46,6 +55,7 @@ impl Icon {
             Icon::Search => include_bytes!("../../icons/search.svg"),
             Icon::Filter => include_bytes!("../../icons/filter.svg"),
             Icon::Reply => include_bytes!("../../icons/reply.svg"),
+            Icon::ReplyAll => include_bytes!("../../icons/reply_all.svg"),
             Icon::Forward => include_bytes!("../../icons/forward.svg"),
             Icon::More => include_bytes!("../../icons/more.svg"),
             Icon::Error => include_bytes!("../../icons/error.svg"),
@@ -59,6 +69,14 @@ impl Icon {
             Icon::Wifi => include_bytes!("../../icons/wifi.svg"),
             Icon::WifiOff => include_bytes!("../../icons/wifi_off.svg"),
             Icon::Paperclip => include_bytes!("../../icons/paperclip.svg"),
+            Icon::Close => include_bytes!("../../icons/close.svg"),
+            Icon::Image => include_bytes!("../../icons/image.svg"),
+            Icon::Shield => include_bytes!("../../icons/shield.svg"),
+            Icon::Sun => include_bytes!("../../icons/sun.svg"),
+            Icon::Moon => include_bytes!("../../icons/moon.svg"),
+            Icon::Undo => include_bytes!("../../icons/undo.svg"),
+            Icon::Back => include_bytes!("../../icons/back.svg"),
+            Icon::Mail => include_bytes!("../../icons/mail.svg"),
         };
         iced::widget::svg::Handle::from_memory(bytes)
     }
