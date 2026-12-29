@@ -94,6 +94,8 @@ pub fn spawn_engine(config: EngineConfig) -> (EngineHandle, JoinHandle<Result<()
         attachment_transfers: HashMap::new(),
         pending_oauth2: HashMap::new(),
         network_online: true,
+        active_mailbox_id: None,
+        active_query: String::new(),
     };
     let join = tokio::spawn(async move {
         let result = runtime.run().await;
@@ -132,6 +134,8 @@ struct EngineRuntime {
     attachment_transfers: HashMap<String, AttachmentTransfer>,
     pending_oauth2: HashMap<String, PendingOAuth2>,
     network_online: bool,
+    active_mailbox_id: Option<MailboxId>,
+    active_query: String,
 }
 
 struct PendingOAuth2 {
@@ -261,7 +265,7 @@ impl EngineRuntime {
 
         let _ = self.event_tx.send(EngineEvent::Ready);
         self.publish_notification_policy();
-        self.publish_snapshot(&storage);
+        self.publish_snapshot(&storage, &search).await;
         self.reconcile_idle_watchers(&storage);
 
         loop {
@@ -273,7 +277,7 @@ impl EngineRuntime {
                     self.handle_command(command, &storage, &search).await;
                 }
                 Some(completion) = self.sync_result_rx.recv() => {
-                    self.handle_sync_completed(&storage, completion);
+                    self.handle_sync_completed(&storage, &search, completion).await;
                 }
                 Some(account_id) = self.idle_wakeup_rx.recv() => {
                     if self.network_online {
@@ -281,7 +285,7 @@ impl EngineRuntime {
                     }
                 }
                 _ = send_queue_tick.tick() => {
-                    self.run_due_send_queue(&storage).await;
+                    self.run_due_send_queue(&storage, &search).await;
                 }
                 _ = sync_tick.tick() => {
                     self.reconcile_idle_watchers(&storage);
@@ -354,7 +358,12 @@ impl EngineRuntime {
         });
     }
 
-    fn handle_sync_completed(&mut self, storage: &Storage, completion: SyncCompletion) {
+    async fn handle_sync_completed(
+        &mut self,
+        storage: &Storage,
+        search: &SearchIndex,
+        completion: SyncCompletion,
+    ) {
         let account_id = completion.account_id;
         self.in_flight_syncs.remove(&account_id);
 
@@ -368,7 +377,7 @@ impl EngineRuntime {
                     remote_deleted = report.remote_deleted,
                     "sync queue flushed"
                 );
-                self.publish_snapshot(storage);
+                self.publish_snapshot(storage, search).await;
                 self.publish_conflicts(storage);
                 for update in report.mailbox_updates {
                     let _ = self.event_tx.send(EngineEvent::NewMessages {
@@ -508,6 +517,8 @@ impl EngineRuntime {
                 self.spawn_account_sync(storage, account_id);
             }
             EngineCommand::ListThreads { mailbox_id, query } => {
+                self.active_mailbox_id = mailbox_id.clone();
+                self.active_query = query.clone();
                 let results = if query.trim().is_empty() {
                     storage.list_threads_for_mailbox(mailbox_id.as_ref())
                 } else {
@@ -544,7 +555,7 @@ impl EngineRuntime {
                 match storage.mark_message_read(&message_id, read) {
                     Ok(()) => {
                         tracing::info!(?message_id, read, "queued local-first mark-read op");
-                        self.publish_snapshot(storage);
+                        self.publish_snapshot(storage, search).await;
                     }
                     Err(error) => {
                         let _ = self.event_tx.send(EngineEvent::Error(error.to_string()));
@@ -555,7 +566,7 @@ impl EngineRuntime {
                 match storage.move_message_to_mailbox_role(&message_id, MailboxRole::Archive) {
                     Ok(()) => {
                         tracing::info!(?message_id, "queued local-first archive op");
-                        self.publish_snapshot(storage);
+                        self.publish_snapshot(storage, search).await;
                     }
                     Err(error) => {
                         let _ = self.event_tx.send(EngineEvent::Error(error.to_string()));
@@ -566,7 +577,7 @@ impl EngineRuntime {
                 match storage.move_message_to_mailbox_role(&message_id, MailboxRole::Trash) {
                     Ok(()) => {
                         tracing::info!(?message_id, "queued local-first trash op");
-                        self.publish_snapshot(storage);
+                        self.publish_snapshot(storage, search).await;
                     }
                     Err(error) => {
                         let _ = self.event_tx.send(EngineEvent::Error(error.to_string()));
@@ -584,7 +595,7 @@ impl EngineRuntime {
                         let _ = storage
                             .set_account_enabled(&AccountId("local-demo".to_string()), false);
                     }
-                    self.publish_snapshot(storage);
+                    self.publish_snapshot(storage, search).await;
                     let _ = self
                         .event_tx
                         .send(EngineEvent::AccountSaved(AccountSummary {
@@ -650,7 +661,7 @@ impl EngineRuntime {
                             "updated account enabled state"
                         );
                         self.reconcile_idle_watchers(storage);
-                        self.publish_snapshot(storage);
+                        self.publish_snapshot(storage, search).await;
                     }
                     Err(error) => {
                         let _ = self.event_tx.send(EngineEvent::Error(error.to_string()));
@@ -671,7 +682,7 @@ impl EngineRuntime {
                         }
                     }
                     tracing::info!(account_id = %account_id.0, "deleted account");
-                    self.publish_snapshot(storage);
+                    self.publish_snapshot(storage, search).await;
                 }
                 Err(error) => {
                     let _ = self.event_tx.send(EngineEvent::Error(error.to_string()));
@@ -703,8 +714,16 @@ impl EngineRuntime {
                     .send(EngineEvent::OAuth2AuthorizationStarted(result));
             }
             EngineCommand::CompleteOAuth2(callback) => {
+                let account_id = callback.account_id.clone();
                 let result = self.complete_oauth2(callback).await;
+                let succeeded = result.is_ok();
                 let _ = self.event_tx.send(EngineEvent::OAuth2Completed(result));
+                if succeeded {
+                    self.reconcile_idle_watchers(storage);
+                    if self.network_online {
+                        self.spawn_account_sync(storage, account_id);
+                    }
+                }
             }
             EngineCommand::CredentialStatus => {
                 let store = OsCredentialStore::new();
@@ -723,7 +742,7 @@ impl EngineRuntime {
                         account_id = %identity.account_id.0,
                         "saved sending identity"
                     );
-                    self.publish_snapshot(storage);
+                    self.publish_snapshot(storage, search).await;
                     let _ = self.event_tx.send(EngineEvent::IdentitySaved(
                         courier_proto::IdentitySummary {
                             id: identity.id,
@@ -742,7 +761,7 @@ impl EngineRuntime {
                 match storage.delete_identity(&identity_id) {
                     Ok(()) => {
                         tracing::info!(identity_id = %identity_id.0, "deleted sending identity");
-                        self.publish_snapshot(storage);
+                        self.publish_snapshot(storage, search).await;
                     }
                     Err(error) => {
                         let _ = self.event_tx.send(EngineEvent::Error(error.to_string()));
@@ -759,6 +778,10 @@ impl EngineRuntime {
                         result: Err("Network is offline; send remains queued".to_string()),
                     });
                     return;
+                }
+
+                if let Ok(Some(draft)) = storage.load_draft(&draft_id) {
+                    let _ = refresh_oauth2_if_needed_for_storage(storage, &draft.account_id).await;
                 }
 
                 let sync = match scheduler_for_draft(storage, &draft_id) {
@@ -781,7 +804,7 @@ impl EngineRuntime {
                             remote_id = ?report.remote_id,
                             "draft sent through sync scheduler"
                         );
-                        self.publish_snapshot(storage);
+                        self.publish_snapshot(storage, search).await;
                         self.publish_send_queue(storage);
                         let _ = self.event_tx.send(EngineEvent::SendResult {
                             task_id: report.task_id,
@@ -801,7 +824,7 @@ impl EngineRuntime {
                 Ok(()) => {
                     tracing::info!(draft_id = ?draft.id, "queued draft save");
                     self.publish_send_queue(storage);
-                    self.run_due_send_queue(storage).await;
+                    self.run_due_send_queue(storage, search).await;
                 }
                 Err(error) => {
                     let _ = self.event_tx.send(EngineEvent::Error(error.to_string()));
@@ -821,7 +844,7 @@ impl EngineRuntime {
                             ?resolution,
                             "resolved sync conflict"
                         );
-                        self.publish_snapshot(storage);
+                        self.publish_snapshot(storage, search).await;
                         self.publish_conflicts(storage);
                     }
                     Err(error) => {
@@ -845,6 +868,10 @@ impl EngineRuntime {
                     return;
                 }
 
+                if let Ok(Some(draft)) = storage.load_draft(&draft_id) {
+                    let _ = refresh_oauth2_if_needed_for_storage(storage, &draft.account_id).await;
+                }
+
                 let sync = match scheduler_for_draft(storage, &draft_id) {
                     Ok(sync) => sync,
                     Err(error) => {
@@ -859,7 +886,7 @@ impl EngineRuntime {
 
                 match sync.send_draft(draft_id).await {
                     Ok(report) => {
-                        self.publish_snapshot(storage);
+                        self.publish_snapshot(storage, search).await;
                         self.publish_send_queue(storage);
                         self.publish_notification(DesktopNotification {
                             id: format!("send-ok:{}", report.task_id.0),
@@ -903,7 +930,7 @@ impl EngineRuntime {
                 }
             },
             EngineCommand::RunDueSendQueue => {
-                self.run_due_send_queue(storage).await;
+                self.run_due_send_queue(storage, search).await;
             }
             EngineCommand::ProbeNetwork => {
                 let status = match storage.list_accounts() {
@@ -1148,6 +1175,8 @@ impl EngineRuntime {
                 }
             }
             EngineCommand::Search(query) => {
+                self.active_mailbox_id = None;
+                self.active_query = query.clone();
                 let results = if query.trim().is_empty() {
                     storage.list_threads().unwrap_or_default()
                 } else {
@@ -1303,7 +1332,7 @@ impl EngineRuntime {
             .send(EngineEvent::AttachmentTransfersUpdated(transfers));
     }
 
-    async fn run_due_send_queue(&mut self, storage: &Storage) {
+    async fn run_due_send_queue(&mut self, storage: &Storage, search: &SearchIndex) {
         if !self.network_online {
             self.publish_network_paused("Due send queue paused while Courier is offline");
             self.publish_send_queue(storage);
@@ -1316,6 +1345,10 @@ impl EngineRuntime {
                 let mut failed = Vec::new();
 
                 for draft_id in draft_ids {
+                    if let Ok(Some(draft)) = storage.load_draft(&draft_id) {
+                        let _ =
+                            refresh_oauth2_if_needed_for_storage(storage, &draft.account_id).await;
+                    }
                     match scheduler_for_draft(storage, &draft_id) {
                         Ok(sync) => match sync.send_draft(draft_id.clone()).await {
                             Ok(report) => sent.push(report),
@@ -1334,9 +1367,10 @@ impl EngineRuntime {
                     failed = failed.len(),
                     "drained due send queue"
                 );
-                self.publish_snapshot(storage);
+                self.publish_snapshot(storage, search).await;
                 self.publish_send_queue(storage);
                 for sent in sent {
+                    let task_id = sent.task_id.clone();
                     self.publish_notification(DesktopNotification {
                         id: format!("send-ok:{}", sent.task_id.0),
                         kind: NotificationKind::Send,
@@ -1346,16 +1380,25 @@ impl EngineRuntime {
                         message_ids: vec![sent.message_id],
                         created_at: unix_timestamp(),
                     });
+                    let _ = self.event_tx.send(EngineEvent::SendResult {
+                        task_id,
+                        result: Ok(()),
+                    });
                 }
                 for (draft_id, error) in failed {
+                    let task_id = TaskId(format!("send:{}", draft_id.0));
                     self.publish_notification(DesktopNotification {
                         id: format!("send-error:{}", draft_id.0),
                         kind: NotificationKind::Error,
-                        title: "Send retry failed".to_string(),
-                        body: error,
+                        title: "Send failed".to_string(),
+                        body: error.clone(),
                         account_id: None,
                         message_ids: Vec::new(),
                         created_at: unix_timestamp(),
+                    });
+                    let _ = self.event_tx.send(EngineEvent::SendResult {
+                        task_id,
+                        result: Err(error),
                     });
                 }
             }
@@ -1532,7 +1575,7 @@ impl EngineRuntime {
         });
     }
 
-    fn publish_snapshot(&self, storage: &Storage) {
+    async fn publish_snapshot(&self, storage: &Storage, search: &SearchIndex) {
         match storage.list_accounts() {
             Ok(accounts) => {
                 let _ = self.event_tx.send(EngineEvent::AccountsUpdated(accounts));
@@ -1573,7 +1616,15 @@ impl EngineRuntime {
             }
         }
 
-        match storage.list_threads() {
+        let threads = if self.active_query.trim().is_empty() {
+            storage.list_threads_for_mailbox(self.active_mailbox_id.as_ref())
+        } else {
+            search
+                .query_in_mailbox(&self.active_query, self.active_mailbox_id.as_ref())
+                .await
+        };
+
+        match threads {
             Ok(threads) => {
                 let _ = self.event_tx.send(EngineEvent::ThreadsUpdated(threads));
             }

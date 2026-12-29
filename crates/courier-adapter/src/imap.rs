@@ -103,11 +103,11 @@ pub(crate) async fn open_tls_imap_session(
         }
     };
 
-    match auth_secret {
+    let mut session = match auth_secret {
         ImapAuthSecret::Password(password) => client
             .login(&account.email, password)
             .await
-            .map_err(|(error, _)| Error::Imap(error.to_string())),
+            .map_err(|(error, _)| Error::Imap(error.to_string()))?,
         ImapAuthSecret::OAuthAccessToken(access_token) => {
             let auth = Xoauth2Authenticator {
                 user: account.email.clone(),
@@ -116,9 +116,28 @@ pub(crate) async fn open_tls_imap_session(
             client
                 .authenticate("XOAUTH2", &auth)
                 .await
-                .map_err(|(error, _)| Error::Imap(error.to_string()))
+                .map_err(|(error, _)| Error::Imap(error.to_string()))?
         }
+    };
+
+    // RFC 2971 IMAP ID: required by providers such as NetEase 163/126 before SELECT INBOX;
+    // safely ignored when a server does not implement the ID extension.
+    if let Err(error) = session
+        .id([
+            ("name", Some("Courier")),
+            ("version", Some(env!("CARGO_PKG_VERSION"))),
+            ("vendor", Some("Hephaestus")),
+        ])
+        .await
+    {
+        tracing::debug!(
+            host = %endpoint.host,
+            error = %error,
+            "imap server did not accept RFC 2971 ID command; continuing"
+        );
     }
+
+    Ok(session)
 }
 
 pub(crate) async fn list_imap_mailboxes(

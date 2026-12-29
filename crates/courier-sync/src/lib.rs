@@ -550,17 +550,40 @@ fn unix_timestamp() -> i64 {
 }
 
 fn outgoing_message_from_draft(draft: &DraftMessage, from: String) -> OutgoingMessage {
+    let now_secs = unix_timestamp();
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let domain = sender_domain(&from);
+    let safe_id: String = draft
+        .id
+        .0
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(32)
+        .collect();
+    let message_id = format!("<courier.{now_nanos}.{safe_id}@{domain}>");
+    let date_header = format_rfc2822_utc(now_secs);
+    let encoded_subject = encode_rfc2047_if_needed(&sanitize_header(&draft.subject));
+
     let mut headers = vec![
+        format!("Date: {date_header}"),
+        format!("Message-ID: {message_id}"),
         format!("From: {}", sanitize_header(&from)),
         format!("To: {}", sanitize_header_list(&draft.to)),
-        format!("Subject: {}", sanitize_header(&draft.subject)),
-        "MIME-Version: 1.0".to_string(),
-        "Content-Type: text/plain; charset=utf-8".to_string(),
     ];
 
     if !draft.cc.is_empty() {
-        headers.insert(2, format!("Cc: {}", sanitize_header_list(&draft.cc)));
+        headers.push(format!("Cc: {}", sanitize_header_list(&draft.cc)));
     }
+
+    headers.extend([
+        format!("Subject: {encoded_subject}"),
+        "MIME-Version: 1.0".to_string(),
+        "Content-Type: text/plain; charset=utf-8".to_string(),
+        "Content-Transfer-Encoding: 8bit".to_string(),
+    ]);
 
     let recipients = draft
         .to
@@ -570,12 +593,128 @@ fn outgoing_message_from_draft(draft: &DraftMessage, from: String) -> OutgoingMe
         .map(|recipient| sanitize_header(recipient))
         .filter(|recipient| !recipient.is_empty())
         .collect();
-    let rfc822 = format!("{}\r\n\r\n{}", headers.join("\r\n"), draft.body).into_bytes();
+    let normalized_body = normalize_crlf(&draft.body);
+    let rfc822 = format!("{}\r\n\r\n{}", headers.join("\r\n"), normalized_body).into_bytes();
     OutgoingMessage {
         rfc822,
         from,
         recipients,
     }
+}
+
+fn sender_domain(from: &str) -> String {
+    let candidate = from
+        .rfind('<')
+        .and_then(|start| {
+            from[start + 1..]
+                .find('>')
+                .map(|end| &from[start + 1..start + 1 + end])
+        })
+        .unwrap_or(from)
+        .trim();
+    candidate
+        .rsplit_once('@')
+        .map(|(_, domain)| {
+            domain
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+                .collect::<String>()
+        })
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "courier.local".to_string())
+}
+
+fn format_rfc2822_utc(timestamp: i64) -> String {
+    const SECS_PER_DAY: i64 = 86_400;
+    const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    let days = timestamp.div_euclid(SECS_PER_DAY);
+    let sod = timestamp.rem_euclid(SECS_PER_DAY);
+    let hour = sod / 3_600;
+    let minute = (sod % 3_600) / 60;
+    let second = sod % 60;
+    let weekday = WEEKDAYS[days.rem_euclid(7) as usize];
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    let month_name = MONTHS[(month - 1).clamp(0, 11) as usize];
+
+    format!("{weekday}, {day:02} {month_name} {year:04} {hour:02}:{minute:02}:{second:02} +0000")
+}
+
+fn encode_rfc2047_if_needed(value: &str) -> String {
+    if value.is_ascii() {
+        return value.to_string();
+    }
+
+    // Split on UTF-8 char boundaries into chunks <= 45 bytes so each encoded-word stays <= 75 chars.
+    let mut words = Vec::new();
+    let mut chunk_start = 0;
+    for (idx, ch) in value.char_indices() {
+        let next_end = idx + ch.len_utf8();
+        if next_end - chunk_start > 45 && idx > chunk_start {
+            words.push(format!(
+                "=?UTF-8?B?{}?=",
+                base64_encode(&value.as_bytes()[chunk_start..idx])
+            ));
+            chunk_start = idx;
+        }
+    }
+    if chunk_start < value.len() {
+        words.push(format!(
+            "=?UTF-8?B?{}?=",
+            base64_encode(&value.as_bytes()[chunk_start..])
+        ));
+    }
+    words.join("\r\n ")
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn normalize_crlf(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut prev_cr = false;
+    for ch in body.chars() {
+        if ch == '\n' && !prev_cr {
+            out.push('\r');
+        }
+        out.push(ch);
+        prev_cr = ch == '\r';
+    }
+    out
 }
 
 fn sanitize_header(value: &str) -> String {
@@ -1249,5 +1388,41 @@ mod tests {
             .join("target")
             .join("courier-sync-tests")
             .join(format!("{name}-{nonce}"))
+    }
+
+    #[test]
+    fn outgoing_rfc822_includes_date_message_id_crlf_and_rfc2047_subject() {
+        let draft = DraftMessage {
+            id: DraftId("draft:123".to_string()),
+            account_id: AccountId("acc:1".to_string()),
+            to: vec!["bob@example.com".to_string()],
+            cc: vec!["carol@example.com".to_string()],
+            bcc: vec!["secret@example.com".to_string()],
+            subject: "测试邮件：你好世界".to_string(),
+            body: "第一行\n第二行\r\n第三行".to_string(),
+            attachments: Vec::new(),
+        };
+
+        let outgoing = outgoing_message_from_draft(&draft, "alice@example.com".to_string());
+        let raw = String::from_utf8(outgoing.rfc822).expect("utf-8 rfc822");
+
+        assert!(raw.contains("Date: "));
+        assert!(raw.contains("+0000\r\n"));
+        assert!(raw.contains("Message-ID: <courier."));
+        assert!(raw.contains("@example.com>\r\n"));
+        assert!(raw.contains("Subject: =?UTF-8?B?"));
+        assert!(raw.contains("Cc: carol@example.com\r\n"));
+        assert!(!raw.contains("secret@example.com"));
+        assert_eq!(
+            outgoing.recipients,
+            vec!["bob@example.com", "carol@example.com", "secret@example.com"]
+        );
+        assert!(raw.ends_with("\r\n\r\n第一行\r\n第二行\r\n第三行"));
+    }
+
+    #[test]
+    fn ascii_subject_stays_plain_and_rfc2822_date_formats_known_epoch() {
+        assert_eq!(encode_rfc2047_if_needed("Hello Courier"), "Hello Courier");
+        assert_eq!(format_rfc2822_utc(0), "Thu, 01 Jan 1970 00:00:00 +0000");
     }
 }
