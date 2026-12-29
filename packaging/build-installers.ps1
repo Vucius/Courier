@@ -203,6 +203,8 @@ function Build-LinuxInstallers {
     New-Item -ItemType Directory -Force -Path $usrBin, $usrApps, $usrIcons | Out-Null
     Copy-Required $unixBinary (Join-Path $usrBin $binaryName)
     Copy-Required $icon (Join-Path $usrIcons "dev.hephaestus.courier.png")
+    Copy-Required $icon (Join-Path $appDir "dev.hephaestus.courier.png")
+    Copy-Required $icon (Join-Path $appDir ".DirIcon")
 
     @"
 [Desktop Entry]
