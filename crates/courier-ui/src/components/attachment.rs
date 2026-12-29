@@ -3,47 +3,52 @@ use iced::{Alignment, Background, Border, Element, Length};
 
 use crate::app::Message;
 use crate::components::icon::Icon;
+use crate::theme::Palette;
 
-pub fn chip<'a>(name: impl Into<String>, detail: impl Into<String>) -> Element<'a, Message> {
+pub fn chip<'a>(
+    name: impl Into<String>,
+    detail: impl Into<String>,
+    palette: Palette,
+) -> Element<'a, Message> {
     container(
         row![
-            Icon::Paperclip.view_styled(16.0, crate::theme::TEXT_MUTED),
-            text(name.into()).size(13).color(crate::theme::TEXT),
-            text(detail.into()).size(12).color(crate::theme::TEXT_MUTED),
+            Icon::Paperclip.view_styled(15.0, palette.text_muted),
+            text(name.into()).size(13).color(palette.text),
+            text(detail.into()).size(12).color(palette.text_muted),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
     )
-    .padding([7, 9])
+    .padding([6, 10])
     .width(Length::Shrink)
-    .style(|_| container::Style {
-        background: Some(Background::Color(crate::theme::SURFACE_ALT)),
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.surface_alt)),
         border: Border {
             width: 1.0,
-            radius: 6.0.into(),
-            color: crate::theme::BORDER,
+            radius: crate::theme::RADIUS_MD.into(),
+            color: palette.divider,
         },
         ..container::Style::default()
     })
     .into()
 }
 
-pub fn image_placeholder<'a>(label: &'a str) -> Element<'a, Message> {
+pub fn image_placeholder<'a>(label: &'a str, palette: Palette) -> Element<'a, Message> {
     container(
         row![
-            Icon::Paperclip.view_styled(16.0, crate::theme::TEXT_MUTED),
-            text(label).size(12).color(crate::theme::TEXT_MUTED),
+            Icon::Image.view_styled(15.0, palette.text_muted),
+            text(label).size(12).color(palette.text_muted),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
     )
-    .padding([7, 9])
-    .style(|_| container::Style {
-        background: Some(Background::Color(crate::theme::SURFACE_ALT)),
+    .padding([6, 10])
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.surface_alt)),
         border: Border {
             width: 1.0,
-            radius: 6.0.into(),
-            color: crate::theme::BORDER,
+            radius: crate::theme::RADIUS_MD.into(),
+            color: palette.divider,
         },
         ..container::Style::default()
     })

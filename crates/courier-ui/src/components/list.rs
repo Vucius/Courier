@@ -1,14 +1,22 @@
 use iced::widget::{button, column, container, row, text};
-use iced::{Alignment, Background, Border, Element, Length, Shadow};
+use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow};
 
 use crate::app::Message;
+use crate::theme::Palette;
 
-pub fn section_label<'a>(label: &'a str) -> Element<'a, Message> {
-    text(label)
-        .size(crate::theme::FONT_CAPTION)
-        .color(crate::theme::TEXT_MUTED)
-        .width(Length::Fill)
-        .into()
+pub fn section_label<'a>(label: &'a str, palette: Palette) -> Element<'a, Message> {
+    container(
+        text(label)
+            .size(crate::theme::FONT_CAPTION)
+            .font(Font {
+                weight: iced::font::Weight::Semibold,
+                ..Font::DEFAULT
+            })
+            .color(palette.text_subtle),
+    )
+    .padding([6, 8])
+    .width(Length::Fill)
+    .into()
 }
 
 pub fn outline_row<'a>(
@@ -17,72 +25,48 @@ pub fn outline_row<'a>(
     trailing: Option<Element<'a, Message>>,
     selected: bool,
     on_press: Message,
+    palette: Palette,
 ) -> Element<'a, Message> {
+    let label_font = if selected {
+        Font {
+            weight: iced::font::Weight::Semibold,
+            ..Font::DEFAULT
+        }
+    } else {
+        Font::DEFAULT
+    };
+
     let mut content = row![
         leading.into(),
         text(label)
-            .size(crate::theme::FONT_BODY)
-            .color(crate::theme::TEXT)
+            .size(13)
+            .font(label_font)
+            .color(if selected {
+                palette.accent
+            } else {
+                palette.text
+            })
             .width(Length::Fill)
     ]
     .align_y(Alignment::Center)
     .spacing(crate::theme::SPACE_SM)
+    .padding([0, 8])
     .width(Length::Fill);
 
     if let Some(trailing) = trailing {
-        content = content
-            .push(iced::widget::horizontal_space())
-            .push(trailing);
+        content = content.push(trailing);
     }
 
-    button(row_frame(content, selected))
-        .style(move |_, status| row_button_style(selected, status))
-        .padding(0)
-        .width(Length::Fill)
-        .on_press(on_press)
-        .into()
-}
-
-pub fn message_row_frame<'a>(
-    content: impl Into<Element<'a, Message>>,
-    selected: bool,
-) -> Element<'a, Message> {
-    let accent = if selected {
-        crate::theme::ACCENT
-    } else {
-        iced::Color::TRANSPARENT
-    };
-
-    container(
-        row![
-            container(text(""))
-                .width(Length::Fixed(3.0))
-                .height(Length::Fixed(48.0))
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(accent)),
-                    border: Border {
-                        width: 0.0,
-                        radius: crate::theme::RADIUS_SM.into(),
-                        color: iced::Color::TRANSPARENT,
-                    },
-                    ..container::Style::default()
-                }),
-            content.into(),
-        ]
-        .spacing(crate::theme::SPACE_SM)
-        .align_y(Alignment::Center),
+    button(
+        container(content)
+            .width(Length::Fill)
+            .height(Length::Fixed(30.0))
+            .center_y(Length::Fixed(30.0)),
     )
+    .style(move |_, status| sidebar_row_style(selected, status, palette))
+    .padding(0)
     .width(Length::Fill)
-    .height(Length::Shrink)
-    .padding([0, 8])
-    .style(move |_| container::Style {
-        border: Border {
-            width: 0.0,
-            radius: crate::theme::RADIUS_MD.into(),
-            color: iced::Color::TRANSPARENT,
-        },
-        ..container::Style::default()
-    })
+    .on_press(on_press)
     .into()
 }
 
@@ -91,32 +75,33 @@ pub fn message_row<'a>(
     content: impl Into<Element<'a, Message>>,
     selected: bool,
     on_press: Message,
+    palette: Palette,
 ) -> Element<'a, Message> {
-    let row = row![leading.into(), content.into()]
+    let inner = row![leading.into(), content.into()]
         .align_y(Alignment::Start)
         .spacing(10)
-        .padding(10)
+        .padding([10, 12])
         .width(Length::Fill);
 
-    button(message_row_frame(row, selected))
-        .style(move |_, status| row_button_style(selected, status))
+    button(inner)
+        .style(move |_, status| list_row_style(selected, status, palette))
         .padding(0)
         .width(Length::Fill)
         .on_press(on_press)
         .into()
 }
 
-pub fn metadata_rows<'a>(rows: Vec<(&'a str, String)>) -> Element<'a, Message> {
-    let mut content = column![].spacing(6).padding(12);
+pub fn metadata_rows<'a>(rows: Vec<(&'a str, String)>, palette: Palette) -> Element<'a, Message> {
+    let mut content = column![].spacing(4);
 
     for (label, value) in rows {
         content = content.push(
             row![
                 text(label)
                     .size(12)
-                    .color(crate::theme::TEXT_MUTED)
-                    .width(Length::Fixed(52.0)),
-                text(value).size(13).color(crate::theme::TEXT),
+                    .color(palette.text_subtle)
+                    .width(Length::Fixed(56.0)),
+                text(value).size(13).color(palette.text),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -126,65 +111,45 @@ pub fn metadata_rows<'a>(rows: Vec<(&'a str, String)>) -> Element<'a, Message> {
     content.into()
 }
 
-pub fn row_frame<'a>(
-    content: impl Into<Element<'a, Message>>,
-    selected: bool,
-) -> Element<'a, Message> {
-    let accent = if selected {
-        crate::theme::ACCENT
-    } else {
-        iced::Color::TRANSPARENT
+fn sidebar_row_style(selected: bool, status: button::Status, palette: Palette) -> button::Style {
+    let background = match (selected, status) {
+        (true, _) => Some(Background::Color(palette.row_selected)),
+        (false, button::Status::Hovered) => Some(Background::Color(palette.surface_hover)),
+        (false, button::Status::Pressed) => Some(Background::Color(palette.row_selected)),
+        (false, _) => None,
     };
 
-    container(
-        row![
-            container(text(""))
-                .width(Length::Fixed(3.0))
-                .height(Length::Fixed(18.0))
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(accent)),
-                    border: Border {
-                        width: 0.0,
-                        radius: crate::theme::RADIUS_SM.into(),
-                        color: iced::Color::TRANSPARENT,
-                    },
-                    ..container::Style::default()
-                }),
-            content.into(),
-        ]
-        .spacing(crate::theme::SPACE_SM)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .height(Length::Fixed(34.0))
-    .padding([0, 8])
-    .style(move |_| container::Style {
+    button::Style {
+        background,
+        text_color: if selected {
+            palette.accent
+        } else {
+            palette.text
+        },
         border: Border {
             width: 0.0,
             radius: crate::theme::RADIUS_MD.into(),
-            color: iced::Color::TRANSPARENT,
+            color: Color::TRANSPARENT,
         },
-        ..container::Style::default()
-    })
-    .into()
+        shadow: Shadow::default(),
+    }
 }
 
-fn row_button_style(selected: bool, status: button::Status) -> button::Style {
+fn list_row_style(selected: bool, status: button::Status, palette: Palette) -> button::Style {
     let background = match (selected, status) {
-        (true, button::Status::Pressed) => crate::theme::ACCENT_MUTED,
-        (true, _) => crate::theme::ROW_SELECTED,
-        (false, button::Status::Hovered) => crate::theme::SURFACE_HOVER,
-        (false, button::Status::Pressed) => crate::theme::ROW_SELECTED,
-        (false, _) => crate::theme::SURFACE,
+        (true, _) => palette.row_selected,
+        (false, button::Status::Hovered) => palette.surface_hover,
+        (false, button::Status::Pressed) => palette.row_selected,
+        (false, _) => palette.surface,
     };
 
     button::Style {
         background: Some(Background::Color(background)),
-        text_color: crate::theme::TEXT,
+        text_color: palette.text,
         border: Border {
             width: 0.0,
-            radius: crate::theme::RADIUS_MD.into(),
-            color: iced::Color::TRANSPARENT,
+            radius: 0.0.into(),
+            color: Color::TRANSPARENT,
         },
         shadow: Shadow::default(),
     }

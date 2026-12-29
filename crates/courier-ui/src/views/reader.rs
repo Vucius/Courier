@@ -7,11 +7,14 @@ use courier_proto::{
 use courier_render::{ImageSource, RenderNode, RenderTree, TableCell};
 use courier_security::{AttachmentRisk, classify_attachment};
 use iced::font::{Style, Weight};
-use iced::widget::{button, column, container, progress_bar, row, scrollable, text};
+use iced::widget::{
+    button, column, container, progress_bar, rich_text, row, scrollable, span, text, text_editor,
+};
 use iced::{Alignment, Background, Border, Element, Font, Length};
 
 use crate::app::Message;
 use crate::components::icon::Icon;
+use crate::theme::Palette;
 
 pub struct ReaderViewState<'a> {
     pub body: Option<&'a MessageBody>,
@@ -22,15 +25,17 @@ pub struct ReaderViewState<'a> {
     pub inline_reply_open: bool,
     pub draft_to: &'a str,
     pub draft_subject: &'a str,
-    pub draft_body: &'a str,
+    pub draft_body_content: &'a text_editor::Content,
     pub account_display: Option<String>,
     pub network_online: bool,
     pub sender_trusted: bool,
     pub pending_link_url: Option<&'a str>,
     pub expanded_quotes: &'a HashSet<usize>,
+    pub palette: Palette,
 }
 
 pub fn view<'a>(state: ReaderViewState<'a>) -> Element<'a, Message> {
+    let palette = state.palette;
     match state.body {
         Some(body) => {
             let recipients = if body.to.is_empty() {
@@ -43,30 +48,33 @@ pub fn view<'a>(state: ReaderViewState<'a>) -> Element<'a, Message> {
                 metadata.push(("Account", account.clone()));
             }
 
-            let is_html = body.content_type.to_ascii_lowercase().contains("html");
-            let mut header_actions = row![
-                crate::components::action_bar::button_toolbar_with_icon(
-                    "Reply",
-                    Icon::Reply,
-                    crate::theme::TEXT,
-                    Message::ComposeReply
-                ),
-                crate::components::action_bar::button_toolbar_with_icon(
-                    "Forward",
-                    Icon::Forward,
-                    crate::theme::TEXT,
-                    Message::ComposeForward
-                ),
-            ]
-            .spacing(8);
+            let subject_title = if body.subject.trim().is_empty() {
+                "(No subject)"
+            } else {
+                body.subject.as_str()
+            };
 
-            if is_html {
-                header_actions =
-                    header_actions.push(crate::components::action_bar::button_toolbar(
-                        "Safe HTML",
-                        Message::OpenInBrowser(body.id.clone()),
-                    ));
-            }
+            let header_block = container(
+                column![
+                    text(subject_title)
+                        .size(crate::theme::FONT_HEADING)
+                        .font(Font {
+                            weight: Weight::Semibold,
+                            ..Font::DEFAULT
+                        })
+                        .color(palette.text)
+                        .width(Length::Fill),
+                    row![
+                        crate::components::avatar::view(&body.from, false, palette),
+                        crate::components::list::metadata_rows(metadata, palette),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Start),
+                ]
+                .spacing(10),
+            )
+            .padding([14, 18])
+            .width(Length::Fill);
 
             let rendered_body = render_tree_view(
                 body,
@@ -76,18 +84,12 @@ pub fn view<'a>(state: ReaderViewState<'a>) -> Element<'a, Message> {
                 state.sender_trusted,
                 state.pending_link_url,
                 state.expanded_quotes,
+                palette,
             );
-            let mut content = column![
-                crate::components::surface::header(&body.subject, header_actions),
-                crate::components::surface::divider(),
-                row![
-                    crate::components::avatar::view(&body.from, false),
-                    crate::components::list::metadata_rows(metadata),
-                ]
-                .spacing(10)
-                .padding(12),
-            ]
-            .height(Length::Fill);
+
+            let mut content = column![header_block, crate::components::surface::divider(palette)]
+                .height(Length::Fill)
+                .width(Length::Fill);
 
             if !body.attachments.is_empty() {
                 content = content.push(attachments_view(
@@ -95,100 +97,112 @@ pub fn view<'a>(state: ReaderViewState<'a>) -> Element<'a, Message> {
                     state.attachment_preview,
                     state.attachment_open,
                     state.attachment_transfers,
+                    palette,
                 ));
+                content = content.push(crate::components::surface::divider(palette));
             }
 
             content = content.push(rendered_body);
 
             if state.inline_reply_open {
+                content = content.push(crate::components::surface::divider(palette));
                 content = content.push(inline_reply_view(
                     state.draft_to,
                     state.draft_subject,
-                    state.draft_body,
+                    state.draft_body_content,
+                    palette,
                 ));
             }
 
-            container(content).height(Length::FillPortion(3)).into()
+            container(content)
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .into()
         }
-        None => container(
-            column![
-                container(Icon::Inbox.view_styled(24.0, crate::theme::ACCENT))
-                    .width(Length::Fixed(48.0))
-                    .height(Length::Fixed(48.0))
-                    .center_x(Length::Fixed(48.0))
-                    .center_y(Length::Fixed(48.0))
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(crate::theme::ROW_SELECTED)),
-                        border: Border {
-                            width: 1.0,
-                            radius: 24.0.into(),
-                            color: crate::theme::ACCENT_MUTED,
-                        },
-                        ..container::Style::default()
-                    }),
-                text("No message selected")
-                    .size(16)
-                    .color(crate::theme::TEXT),
-                text(if state.network_online {
-                    "Select an email from the list to read, reply, archive, or delete it."
-                } else {
-                    "Reconnect from the sidebar when you are ready to sync new mail."
-                })
-                .size(13)
-                .color(crate::theme::TEXT_MUTED),
-            ]
-            .align_x(iced::Alignment::Center)
-            .spacing(12),
-        )
-        .center(Length::Fill)
-        .into(),
+        None => {
+            let (detail, action) = if state.network_online {
+                (
+                    "Choose a conversation from the list, or compose a new message (⌘N).",
+                    Some(("Compose", Message::Compose)),
+                )
+            } else {
+                (
+                    "You are working offline. Reconnect when you are ready to sync new mail.",
+                    Some(("Reconnect", Message::ReconnectRequested)),
+                )
+            };
+            crate::components::empty_state::view(
+                Icon::Mail,
+                "No message selected",
+                detail,
+                action,
+                palette,
+            )
+        }
     }
 }
 
-fn inline_reply_view<'a>(to: &'a str, subject: &'a str, body: &'a str) -> Element<'a, Message> {
+fn inline_reply_view<'a>(
+    to: &'a str,
+    subject: &'a str,
+    body_content: &'a text_editor::Content,
+    palette: Palette,
+) -> Element<'a, Message> {
     container(
         column![
             row![
-                crate::components::list::section_label("Reply"),
+                text("Quick Reply")
+                    .size(12)
+                    .font(Font {
+                        weight: Weight::Semibold,
+                        ..Font::DEFAULT
+                    })
+                    .color(palette.text),
                 iced::widget::horizontal_space(),
-                crate::components::action_bar::button_text_with_icon(
+                crate::components::action_bar::button_ghost_with_icon(
                     "Close",
-                    Icon::Delete,
-                    crate::theme::TEXT_MUTED,
-                    Message::CloseInlineReply
+                    Icon::Close,
+                    palette.text_muted,
+                    Message::CloseInlineReply,
+                    palette,
+                    false,
                 ),
                 crate::components::action_bar::button_primary_with_icon(
-                    "Send",
+                    "Send (⌘↩)",
                     Icon::Send,
-                    Message::SendDraft
+                    Message::SendDraft,
+                    palette,
                 ),
             ]
-            .align_y(iced::Alignment::Center),
+            .spacing(8)
+            .padding([8, 12])
+            .align_y(Alignment::Center),
             crate::components::form::labeled_input(
                 "To",
                 "name@example.com",
                 to,
                 Message::DraftToChanged,
+                palette,
             ),
             crate::components::form::labeled_input(
                 "Subject",
                 "Subject",
                 subject,
                 Message::DraftSubjectChanged,
+                palette,
             ),
-            crate::components::form::body_input("Write a reply", body, Message::DraftBodyChanged),
+            crate::components::form::body_editor(
+                body_content,
+                "Write your reply…",
+                Length::Fixed(128.0),
+                palette,
+            ),
         ]
-        .spacing(crate::theme::SPACE_SM),
+        .spacing(2),
     )
-    .padding(10)
     .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(crate::theme::SURFACE_ALT)),
-        border: Border {
-            width: 1.0,
-            radius: crate::theme::RADIUS_LG.into(),
-            color: crate::theme::BORDER,
-        },
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.surface_alt)),
         ..container::Style::default()
     })
     .into()
@@ -199,15 +213,20 @@ fn attachments_view<'a>(
     preview: Option<&'a AttachmentPreview>,
     open_request: Option<&'a AttachmentOpenRequest>,
     transfers: &'a [AttachmentTransfer],
+    palette: Palette,
 ) -> Element<'a, Message> {
-    let mut content = column![crate::components::list::section_label("Attachments")]
-        .spacing(6)
-        .padding([8, 12]);
+    let mut content = column![crate::components::list::section_label(
+        "ATTACHMENTS",
+        palette
+    )]
+    .spacing(6)
+    .padding([8, 16]);
 
     if let Some(notice) = attachment_policy_notice(attachments) {
         content = content.push(crate::components::notice::inline(
             crate::components::notice::NoticeKind::Warning,
             notice,
+            palette,
         ));
     }
 
@@ -215,15 +234,15 @@ fn attachments_view<'a>(
         let transfer = transfers
             .iter()
             .find(|transfer| transfer.attachment.id == attachment.id);
-        content = content.push(attachment_row(attachment, transfer));
+        content = content.push(attachment_row(attachment, transfer, palette));
     }
 
     if let Some(preview) = preview {
-        content = content.push(attachment_preview_view(preview));
+        content = content.push(attachment_preview_view(preview, palette));
     }
 
     if let Some(open_request) = open_request {
-        content = content.push(attachment_open_view(open_request));
+        content = content.push(attachment_open_view(open_request, palette));
     }
 
     content.into()
@@ -232,101 +251,119 @@ fn attachments_view<'a>(
 fn attachment_row<'a>(
     attachment: &'a AttachmentSummary,
     transfer: Option<&'a AttachmentTransfer>,
+    palette: Palette,
 ) -> Element<'a, Message> {
-    let progress = transfer
-        .map(|transfer| transfer.progress)
-        .unwrap_or_else(|| {
-            if attachment.blob_path.is_some() {
-                1.0
-            } else {
-                0.0
-            }
-        });
-    let message = transfer
-        .map(|transfer| transfer.message.as_str())
-        .unwrap_or_else(|| {
-            if attachment.blob_path.is_some() {
-                "Available locally"
-            } else {
-                "Not downloaded"
-            }
-        });
+    let status = transfer.map(|transfer| &transfer.status);
+    let is_downloading = matches!(status, Some(AttachmentTransferStatus::Downloading));
+    let is_failed = matches!(
+        status,
+        Some(AttachmentTransferStatus::Failed | AttachmentTransferStatus::Cancelled)
+    );
 
-    let mut actions = row![].spacing(6);
-    match transfer.map(|transfer| &transfer.status) {
+    let mut actions = row![].spacing(4).align_y(Alignment::Center);
+    match status {
         Some(AttachmentTransferStatus::Downloading) => {
-            actions = actions.push(crate::components::action_bar::button_text(
+            actions = actions.push(crate::components::action_bar::button_ghost(
                 "Cancel",
                 Message::CancelAttachmentDownload(attachment.id.clone()),
+                palette,
             ));
         }
-        Some(AttachmentTransferStatus::Failed | AttachmentTransferStatus::Cancelled)
-        | Some(AttachmentTransferStatus::Missing)
-        | None
-            if attachment.blob_path.is_none() =>
-        {
-            actions = actions.push(crate::components::action_bar::button_text(
-                "Download",
-                Message::DownloadAttachment(attachment.id.clone()),
-            ));
-            actions = actions.push(crate::components::action_bar::button_text(
+        _ if is_failed && attachment.blob_path.is_none() => {
+            actions = actions.push(crate::components::action_bar::button_ghost_accent(
                 "Retry",
                 Message::RetryAttachmentDownload(attachment.id.clone()),
+                palette,
+            ));
+        }
+        _ if attachment.blob_path.is_none() => {
+            actions = actions.push(crate::components::action_bar::button_ghost_accent(
+                "Download",
+                Message::DownloadAttachment(attachment.id.clone()),
+                palette,
             ));
         }
         _ => {
-            actions = actions.push(crate::components::action_bar::button_text(
+            actions = actions.push(crate::components::action_bar::button_ghost(
                 "Preview",
                 Message::PreviewAttachment(attachment.id.clone()),
+                palette,
             ));
-            actions = actions.push(crate::components::action_bar::button_text(
+            actions = actions.push(crate::components::action_bar::button_ghost_accent(
                 "Open",
                 Message::OpenAttachment(attachment.id.clone()),
+                palette,
             ));
         }
     }
 
-    column![
+    let mut block = column![
         row![
             crate::components::attachment::chip(
                 attachment.filename.clone(),
                 attachment_detail(attachment),
+                palette,
             ),
+            iced::widget::horizontal_space(),
             actions,
         ]
-        .spacing(6)
-        .align_y(iced::Alignment::Center)
-        .width(Length::Fill),
-        row![
-            progress_bar(0.0..=1.0, progress.clamp(0.0, 1.0)).width(Length::Fixed(160.0)),
-            text(message).size(12).color(crate::theme::TEXT_MUTED),
-        ]
         .spacing(8)
-        .align_y(iced::Alignment::Center)
+        .align_y(Alignment::Center)
         .width(Length::Fill),
     ]
     .spacing(4)
-    .width(Length::Fill)
-    .into()
+    .width(Length::Fill);
+
+    if is_downloading {
+        let progress = transfer.map(|t| t.progress.clamp(0.0, 1.0)).unwrap_or(0.0);
+        let msg = transfer
+            .map(|t| t.message.as_str())
+            .unwrap_or("Downloading…");
+        block = block.push(
+            row![
+                progress_bar(0.0..=1.0, progress)
+                    .width(Length::Fixed(160.0))
+                    .height(Length::Fixed(6.0)),
+                text(msg).size(11).color(palette.text_muted),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    } else if is_failed && let Some(t) = transfer {
+        block = block.push(text(&t.message).size(11).color(palette.danger));
+    }
+
+    block.into()
 }
 
-fn attachment_preview_view<'a>(preview: &'a AttachmentPreview) -> Element<'a, Message> {
+fn attachment_preview_view<'a>(
+    preview: &'a AttachmentPreview,
+    palette: Palette,
+) -> Element<'a, Message> {
     let mut content = column![
         row![
-            crate::components::list::section_label("Attachment preview"),
+            text("Attachment Preview")
+                .size(12)
+                .font(Font {
+                    weight: Weight::Semibold,
+                    ..Font::DEFAULT
+                })
+                .color(palette.text),
             iced::widget::horizontal_space(),
-            crate::components::action_bar::button_text(
+            crate::components::action_bar::button_ghost_with_icon(
                 "Dismiss",
+                Icon::Close,
+                palette.text_muted,
                 Message::DismissAttachmentNotice,
+                palette,
+                false,
             ),
         ]
-        .align_y(iced::Alignment::Center),
+        .align_y(Alignment::Center),
         text(&preview.attachment.filename)
             .size(13)
-            .color(crate::theme::TEXT),
-        text(&preview.message)
-            .size(12)
-            .color(crate::theme::TEXT_MUTED),
+            .color(palette.text),
+        text(&preview.message).size(12).color(palette.text_muted),
     ]
     .spacing(6);
 
@@ -337,17 +374,18 @@ fn attachment_preview_view<'a>(preview: &'a AttachmentPreview) -> Element<'a, Me
                     container(
                         text(content_text)
                             .size(12)
-                            .color(crate::theme::TEXT)
+                            .font(Font::MONOSPACE)
+                            .color(palette.text)
                             .width(Length::Fill),
                     )
-                    .padding(8)
+                    .padding(10)
                     .width(Length::Fill)
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(crate::theme::SURFACE)),
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(palette.surface)),
                         border: Border {
                             width: 1.0,
-                            radius: 4.0.into(),
-                            color: crate::theme::BORDER,
+                            radius: crate::theme::RADIUS_SM.into(),
+                            color: palette.divider,
                         },
                         ..container::Style::default()
                     }),
@@ -355,33 +393,50 @@ fn attachment_preview_view<'a>(preview: &'a AttachmentPreview) -> Element<'a, Me
             }
         }
         AttachmentPreviewKind::Image => {
-            content = content.push(crate::components::attachment::image_placeholder(
-                preview.path.as_deref().unwrap_or("Image attachment"),
-            ));
+            if let Some(path) = preview.path.as_deref()
+                && std::path::Path::new(path).exists()
+            {
+                content = content.push(
+                    container(iced::widget::image(path).content_fit(iced::ContentFit::Contain))
+                        .width(Length::Fill)
+                        .padding(8),
+                );
+            } else {
+                content = content.push(crate::components::attachment::image_placeholder(
+                    preview.path.as_deref().unwrap_or("Image attachment"),
+                    palette,
+                ));
+            }
         }
         AttachmentPreviewKind::Pdf => {
             content = content.push(
                 container(
-                    column![
-                        text("PDF document").size(14).color(crate::theme::TEXT),
-                        text(preview.path.as_deref().unwrap_or("Local PDF attachment"))
-                            .size(12)
-                            .color(crate::theme::TEXT_MUTED),
-                        crate::components::action_bar::button_text(
+                    row![
+                        column![
+                            text("PDF Document").size(13).color(palette.text),
+                            text(preview.path.as_deref().unwrap_or("Local PDF attachment"))
+                                .size(12)
+                                .color(palette.text_muted),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        crate::components::action_bar::button_secondary(
                             "Open PDF",
                             Message::OpenAttachment(preview.attachment.id.clone()),
+                            palette,
                         ),
                     ]
-                    .spacing(6),
+                    .spacing(8)
+                    .align_y(Alignment::Center),
                 )
-                .padding(8)
+                .padding(10)
                 .width(Length::Fill)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(crate::theme::SURFACE)),
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(palette.surface)),
                     border: Border {
                         width: 1.0,
-                        radius: 4.0.into(),
-                        color: crate::theme::BORDER,
+                        radius: crate::theme::RADIUS_SM.into(),
+                        color: palette.divider,
                     },
                     ..container::Style::default()
                 }),
@@ -393,61 +448,73 @@ fn attachment_preview_view<'a>(preview: &'a AttachmentPreview) -> Element<'a, Me
     }
 
     container(content)
-        .padding(8)
+        .padding(10)
         .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(crate::theme::SURFACE_ALT)),
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.surface_alt)),
             border: Border {
                 width: 1.0,
-                radius: 6.0.into(),
-                color: crate::theme::BORDER,
+                radius: crate::theme::RADIUS_MD.into(),
+                color: palette.divider,
             },
             ..container::Style::default()
         })
         .into()
 }
 
-fn attachment_open_view<'a>(request: &'a AttachmentOpenRequest) -> Element<'a, Message> {
+fn attachment_open_view<'a>(
+    request: &'a AttachmentOpenRequest,
+    palette: Palette,
+) -> Element<'a, Message> {
     let kind = if request.allowed {
-        crate::components::notice::NoticeKind::Success
+        crate::components::notice::NoticeKind::Info
     } else {
         crate::components::notice::NoticeKind::Error
     };
     let message = if request.allowed {
         match request.path.as_ref() {
-            Some(path) => format!("Ready to open {} at {}", request.attachment.filename, path),
+            Some(path) => format!("Ready to open {} ({})", request.attachment.filename, path),
             None => format!("{} has no local file to open", request.attachment.filename),
         }
     } else {
         format!("{}: {}", request.attachment.filename, request.reason)
     };
 
-    let mut content = row![
-        crate::components::notice::inline(kind, message),
+    let mut action_row = row![
         iced::widget::horizontal_space(),
-        crate::components::action_bar::button_text("Dismiss", Message::DismissAttachmentNotice),
+        crate::components::action_bar::button_ghost(
+            "Dismiss",
+            Message::DismissAttachmentNotice,
+            palette,
+        ),
     ]
     .spacing(8)
-    .align_y(iced::Alignment::Center)
-    .width(Length::Fill);
+    .align_y(Alignment::Center);
 
     if request.allowed && request.path.is_some() {
-        content = content.push(crate::components::action_bar::button_text(
-            "Open now",
+        action_row = action_row.push(crate::components::action_bar::button_primary(
+            "Open with Default App",
             Message::ConfirmOpenAttachment(request.attachment.id.clone()),
+            palette,
         ));
     }
 
-    content.into()
+    column![
+        crate::components::notice::inline(kind, message, palette),
+        action_row,
+    ]
+    .spacing(6)
+    .width(Length::Fill)
+    .into()
 }
 
 fn attachment_detail(attachment: &AttachmentSummary) -> String {
     let decision =
         classify_attachment(&attachment.filename, &attachment.mime_type, attachment.size);
     format!(
-        "{} - {} - {}",
-        attachment.mime_type,
+        "{} · {} · {}",
         format_size(attachment.size),
+        attachment.mime_type,
         decision.reason
     )
 }
@@ -458,7 +525,7 @@ fn attachment_policy_notice(attachments: &[AttachmentSummary]) -> Option<&'stati
         match classify_attachment(&attachment.filename, &attachment.mime_type, attachment.size).risk
         {
             AttachmentRisk::Blocked => {
-                return Some("One or more attachments are blocked by policy.");
+                return Some("One or more attachments are blocked by security policy.");
             }
             AttachmentRisk::Caution => has_caution = true,
             AttachmentRisk::Low => {}
@@ -466,7 +533,7 @@ fn attachment_policy_notice(attachments: &[AttachmentSummary]) -> Option<&'stati
     }
 
     if has_caution {
-        Some("Review attachment details before opening.")
+        Some("Review attachment type and sender before opening.")
     } else {
         None
     }
@@ -485,6 +552,7 @@ fn format_size(size: u64) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_tree_view<'a>(
     body: &'a MessageBody,
     render_tree: Option<&'a RenderTree>,
@@ -493,23 +561,28 @@ fn render_tree_view<'a>(
     sender_trusted: bool,
     pending_link_url: Option<&'a str>,
     expanded_quotes: &'a HashSet<usize>,
+    palette: Palette,
 ) -> Element<'a, Message> {
-    let mut content = column![].spacing(8).padding(12).width(Length::Fill);
-
-    if let Some(url) = pending_link_url {
-        content = content.push(link_confirmation_banner(url));
-    }
+    let mut content = column![].spacing(10).padding([14, 18]).width(Length::Fill);
 
     let is_html = body.content_type.to_ascii_lowercase().contains("html");
+    let blocked_remote = render_tree.is_some_and(|tree| tree.blocked_remote_images);
+
+    if let Some(url) = pending_link_url {
+        content = content.push(link_confirmation_banner(url, palette));
+    }
+
+    if blocked_remote || (sender_trusted && is_html) || is_html {
+        content = content.push(privacy_shield_strip(
+            body,
+            blocked_remote,
+            sender_trusted,
+            palette,
+        ));
+    }
 
     match render_tree {
         Some(tree) => {
-            if tree.blocked_remote_images {
-                content = content.push(remote_images_blocked_banner(body));
-            } else if sender_trusted && is_html {
-                content = content.push(trusted_sender_banner(&body.from));
-            }
-
             let mut quote_counter = 0usize;
             for node in &tree.nodes {
                 content = content.push(render_node(
@@ -518,6 +591,7 @@ fn render_tree_view<'a>(
                     expanded_quotes,
                     &mut quote_counter,
                     false,
+                    palette,
                 ));
             }
         }
@@ -525,7 +599,7 @@ fn render_tree_view<'a>(
             content = content.push(
                 text(fallback)
                     .size(14)
-                    .color(crate::theme::TEXT)
+                    .color(palette.text)
                     .width(Length::Fill),
             );
         }
@@ -534,100 +608,128 @@ fn render_tree_view<'a>(
     scrollable(content).height(Length::Fill).into()
 }
 
-fn link_confirmation_banner<'a>(url: &'a str) -> Element<'a, Message> {
+fn privacy_shield_strip<'a>(
+    body: &'a MessageBody,
+    blocked_remote_images: bool,
+    sender_trusted: bool,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let (shield_color, status_copy) = if blocked_remote_images {
+        (
+            palette.warning,
+            "Privacy Shield · Remote images blocked to protect your privacy.",
+        )
+    } else if sender_trusted {
+        (
+            palette.success,
+            "Privacy Shield · Trusted sender (remote images allowed).",
+        )
+    } else {
+        (
+            palette.text_muted,
+            "Privacy Shield · Rendered natively without WebView.",
+        )
+    };
+
+    let mut actions = row![].spacing(6).align_y(Alignment::Center);
+    if blocked_remote_images {
+        actions = actions
+            .push(crate::components::action_bar::button_secondary(
+                "Load Once",
+                Message::AllowRemoteImagesOnce(body.id.clone()),
+                palette,
+            ))
+            .push(crate::components::action_bar::button_ghost_accent(
+                "Trust Sender",
+                Message::SetSenderTrusted(body.from.clone(), true),
+                palette,
+            ));
+    } else if sender_trusted {
+        actions = actions.push(crate::components::action_bar::button_ghost(
+            "Revoke Trust",
+            Message::SetSenderTrusted(body.from.clone(), false),
+            palette,
+        ));
+    }
+
+    actions = actions.push(crate::components::action_bar::button_ghost(
+        "Safe HTML",
+        Message::OpenInBrowser(body.id.clone()),
+        palette,
+    ));
+
+    container(
+        row![
+            Icon::Shield.view_styled(15.0, shield_color),
+            text(status_copy)
+                .size(12)
+                .color(palette.text_muted)
+                .width(Length::Fill),
+            actions,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([6, 10])
+    .width(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.surface_alt)),
+        border: Border {
+            width: 1.0,
+            radius: crate::theme::RADIUS_MD.into(),
+            color: if blocked_remote_images {
+                palette.warning
+            } else {
+                palette.divider
+            },
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn link_confirmation_banner<'a>(url: &'a str, palette: Palette) -> Element<'a, Message> {
     container(
         column![
             row![
-                text("Confirm external link")
+                Icon::Shield.view_styled(15.0, palette.warning),
+                text("Confirm external link before opening")
                     .size(12)
-                    .color(crate::theme::WARNING)
+                    .color(palette.warning)
                     .font(Font {
                         weight: Weight::Semibold,
                         ..Font::DEFAULT
                     }),
                 iced::widget::horizontal_space(),
-                crate::components::action_bar::button_text("Cancel", Message::DismissLinkConfirm),
+                crate::components::action_bar::button_ghost(
+                    "Cancel",
+                    Message::DismissLinkConfirm,
+                    palette,
+                ),
                 crate::components::action_bar::button_primary(
                     "Open in Browser",
                     Message::ConfirmOpenLink(url.to_string()),
+                    palette,
                 ),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            text(url).size(12).color(crate::theme::TEXT),
+            text(url)
+                .size(12)
+                .font(Font::MONOSPACE)
+                .color(palette.text)
+                .width(Length::Fill),
         ]
         .spacing(6),
     )
     .padding([8, 12])
     .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(crate::theme::SURFACE_ALT)),
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.surface_alt)),
         border: Border {
             width: 1.0,
-            radius: crate::theme::RADIUS_SM.into(),
-            color: crate::theme::WARNING,
-        },
-        ..container::Style::default()
-    })
-    .into()
-}
-
-fn remote_images_blocked_banner<'a>(body: &'a MessageBody) -> Element<'a, Message> {
-    container(
-        row![
-            text("Remote images were blocked for privacy.")
-                .size(12)
-                .color(crate::theme::WARNING),
-            iced::widget::horizontal_space(),
-            crate::components::action_bar::button_toolbar(
-                "Allow Once",
-                Message::AllowRemoteImagesOnce(body.id.clone()),
-            ),
-            crate::components::action_bar::button_toolbar(
-                "Trust Sender",
-                Message::SetSenderTrusted(body.from.clone(), true),
-            ),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .padding([8, 12])
-    .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(crate::theme::SURFACE_ALT)),
-        border: Border {
-            width: 1.0,
-            radius: crate::theme::RADIUS_SM.into(),
-            color: crate::theme::WARNING,
-        },
-        ..container::Style::default()
-    })
-    .into()
-}
-
-fn trusted_sender_banner<'a>(sender: &'a str) -> Element<'a, Message> {
-    container(
-        row![
-            text("Trusted sender: remote images allowed for this sender.")
-                .size(12)
-                .color(crate::theme::TEXT_MUTED),
-            iced::widget::horizontal_space(),
-            crate::components::action_bar::button_text(
-                "Revoke Trust",
-                Message::SetSenderTrusted(sender.to_string(), false),
-            ),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .padding([6, 12])
-    .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(crate::theme::SURFACE_ALT)),
-        border: Border {
-            width: 1.0,
-            radius: crate::theme::RADIUS_SM.into(),
-            color: crate::theme::BORDER,
+            radius: crate::theme::RADIUS_MD.into(),
+            color: palette.warning,
         },
         ..container::Style::default()
     })
@@ -640,13 +742,11 @@ fn render_node<'a>(
     expanded_quotes: &'a HashSet<usize>,
     quote_counter: &mut usize,
     emphasize_header: bool,
+    palette: Palette,
 ) -> Element<'a, Message> {
     match node {
         RenderNode::Text(value) => {
-            let mut label = text(value)
-                .size(14)
-                .color(crate::theme::TEXT)
-                .width(Length::Fill);
+            let mut label = text(value).size(14).color(palette.text).width(Length::Fill);
             if emphasize_header {
                 label = label.font(Font {
                     weight: Weight::Semibold,
@@ -655,24 +755,19 @@ fn render_node<'a>(
             }
             label.into()
         }
-        RenderNode::Code(value) => code_inline(value),
-        RenderNode::Preformatted(value) => preformatted_block(value),
-        RenderNode::Paragraph(children) => {
-            let mut line = row![].spacing(4).width(Length::Fill);
-            for child in children {
-                line = line.push(render_inline_node(
-                    child,
-                    attachments,
-                    expanded_quotes,
-                    quote_counter,
-                    emphasize_header,
-                ));
-            }
-            line.into()
-        }
+        RenderNode::Code(value) => code_inline(value, palette),
+        RenderNode::Preformatted(value) => preformatted_block(value, palette),
+        RenderNode::Paragraph(children) => render_paragraph(
+            children,
+            attachments,
+            expanded_quotes,
+            quote_counter,
+            emphasize_header,
+            palette,
+        ),
         RenderNode::Heading { level, children } => text(children_text(children))
             .size(heading_size(*level))
-            .color(crate::theme::TEXT)
+            .color(palette.text)
             .font(Font {
                 weight: Weight::Semibold,
                 ..Font::DEFAULT
@@ -682,25 +777,19 @@ fn render_node<'a>(
         RenderNode::Link { href, children } => {
             let label = children_text(children);
             let display = if label.trim().is_empty() {
-                href.as_str()
+                href.clone()
             } else {
-                label.as_str()
+                label
             };
-            button(
-                column![
-                    text(display.to_string())
-                        .size(14)
-                        .color(crate::theme::ACCENT),
-                    text(href).size(11).color(crate::theme::TEXT_MUTED),
-                ]
-                .spacing(2),
-            )
-            .padding(0)
-            .style(button::text)
-            .on_press(Message::LinkClicked(href.clone()))
+            rich_text([span(display)
+                .color(palette.accent)
+                .underline(true)
+                .link(Message::LinkClicked(href.clone()))])
+            .size(14)
+            .width(Length::Fill)
             .into()
         }
-        RenderNode::Image(source) => image_label(source, attachments),
+        RenderNode::Image(source) => image_label(source, attachments, palette),
         RenderNode::BlockQuote {
             depth,
             collapsed,
@@ -710,17 +799,31 @@ fn render_node<'a>(
             *quote_counter = quote_counter.saturating_add(1);
             let is_expanded = !*collapsed || expanded_quotes.contains(&quote_index);
 
-            let mut quote = column![].spacing(6).padding(8).width(Length::Fill);
+            let mut quote = column![].spacing(6).width(Length::Fill);
             if *collapsed {
                 let toggle_label = if is_expanded {
-                    format!("Hide quoted reply (depth {depth})")
+                    format!("Hide quoted reply (level {depth})")
                 } else {
-                    format!("Show quoted reply (depth {depth})")
+                    format!("Show quoted reply (level {depth})")
                 };
                 quote = quote.push(
-                    button(text(toggle_label).size(12).color(crate::theme::ACCENT))
-                        .padding([2, 0])
-                        .style(button::text)
+                    button(text(toggle_label).size(12).color(palette.accent))
+                        .padding([2, 6])
+                        .style(move |_, status| button::Style {
+                            background: match status {
+                                button::Status::Hovered | button::Status::Pressed => {
+                                    Some(Background::Color(palette.surface_hover))
+                                }
+                                _ => None,
+                            },
+                            text_color: palette.accent,
+                            border: Border {
+                                width: 0.0,
+                                radius: crate::theme::RADIUS_SM.into(),
+                                color: iced::Color::TRANSPARENT,
+                            },
+                            shadow: iced::Shadow::default(),
+                        })
                         .on_press(Message::ToggleQuoteCollapsed(quote_index)),
                 );
             }
@@ -732,18 +835,19 @@ fn render_node<'a>(
                         expanded_quotes,
                         quote_counter,
                         false,
+                        palette,
                     ));
                 }
             }
             container(quote)
-                .padding([8, 10])
+                .padding([8, 12])
                 .width(Length::Fill)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(crate::theme::SURFACE_ALT)),
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(palette.surface_alt)),
                     border: Border {
                         width: 1.0,
-                        radius: 4.0.into(),
-                        color: crate::theme::BORDER,
+                        radius: crate::theme::RADIUS_MD.into(),
+                        color: palette.divider,
                     },
                     ..container::Style::default()
                 })
@@ -755,7 +859,7 @@ fn render_node<'a>(
                 let marker = if *ordered {
                     format!("{}.", index + 1)
                 } else {
-                    "-".to_string()
+                    "•".to_string()
                 };
                 let mut item_body = column![].spacing(4).width(Length::Fill);
                 for node in item {
@@ -765,14 +869,15 @@ fn render_node<'a>(
                         expanded_quotes,
                         quote_counter,
                         false,
+                        palette,
                     ));
                 }
                 list = list.push(
                     row![
                         text(marker)
                             .size(14)
-                            .color(crate::theme::TEXT_MUTED)
-                            .width(Length::Fixed(24.0)),
+                            .color(palette.text_muted)
+                            .width(Length::Fixed(22.0)),
                         item_body,
                     ]
                     .spacing(6)
@@ -781,36 +886,121 @@ fn render_node<'a>(
             }
             list.into()
         }
-        RenderNode::Strong(children) => render_styled_inline(children, Weight::Bold, Style::Normal),
-        RenderNode::Emphasis(children) => {
-            render_styled_inline(children, Weight::Normal, Style::Italic)
-        }
-        RenderNode::HorizontalRule => crate::components::surface::divider(),
+        RenderNode::Strong(children) => text(children_text(children))
+            .size(14)
+            .color(palette.text)
+            .font(Font {
+                weight: Weight::Bold,
+                ..Font::DEFAULT
+            })
+            .width(Length::Fill)
+            .into(),
+        RenderNode::Emphasis(children) => text(children_text(children))
+            .size(14)
+            .color(palette.text)
+            .font(Font {
+                style: Style::Italic,
+                ..Font::DEFAULT
+            })
+            .width(Length::Fill)
+            .into(),
+        RenderNode::HorizontalRule => crate::components::surface::divider(palette),
         RenderNode::LineBreak => text("").height(Length::Fixed(6.0)).into(),
-        RenderNode::Table { rows } => table_view(rows, attachments, expanded_quotes, quote_counter),
+        RenderNode::Table { rows } => {
+            table_view(rows, attachments, expanded_quotes, quote_counter, palette)
+        }
     }
 }
 
-fn render_inline_node<'a>(
-    node: &'a RenderNode,
+fn render_paragraph<'a>(
+    children: &'a [RenderNode],
     attachments: &'a [AttachmentSummary],
     expanded_quotes: &'a HashSet<usize>,
     quote_counter: &mut usize,
     emphasize_header: bool,
+    palette: Palette,
 ) -> Element<'a, Message> {
+    let mut blocks: Vec<Element<'a, Message>> = Vec::new();
+    let mut spans: Vec<iced::widget::text::Span<'a, Message>> = Vec::new();
+
+    for child in children {
+        if collect_inline_spans(child, &mut spans, emphasize_header, palette) {
+            continue;
+        }
+        if !spans.is_empty() {
+            let flushed = std::mem::take(&mut spans);
+            blocks.push(rich_text(flushed).size(14).width(Length::Fill).into());
+        }
+        blocks.push(render_node(
+            child,
+            attachments,
+            expanded_quotes,
+            quote_counter,
+            emphasize_header,
+            palette,
+        ));
+    }
+
+    if !spans.is_empty() {
+        blocks.push(rich_text(spans).size(14).width(Length::Fill).into());
+    }
+
+    if blocks.len() == 1 {
+        blocks.pop().unwrap()
+    } else {
+        column(blocks).spacing(6).width(Length::Fill).into()
+    }
+}
+
+fn collect_inline_spans<'a>(
+    node: &'a RenderNode,
+    spans: &mut Vec<iced::widget::text::Span<'a, Message>>,
+    emphasize_header: bool,
+    palette: Palette,
+) -> bool {
     match node {
         RenderNode::Text(value) => {
-            let mut label = text(value).size(14).color(crate::theme::TEXT);
+            let mut s = span(value.as_str()).color(palette.text);
             if emphasize_header {
-                label = label.font(Font {
+                s = s.font(Font {
                     weight: Weight::Semibold,
                     ..Font::DEFAULT
                 });
             }
-            label.into()
+            spans.push(s);
+            true
         }
-        RenderNode::Code(value) => code_inline(value),
-        RenderNode::Preformatted(value) => preformatted_block(value),
+        RenderNode::Code(value) => {
+            spans.push(
+                span(format!(" {value} "))
+                    .font(Font::MONOSPACE)
+                    .color(palette.text)
+                    .background(palette.surface_alt),
+            );
+            true
+        }
+        RenderNode::Strong(children) => {
+            spans.push(
+                span(children_text(children))
+                    .font(Font {
+                        weight: Weight::Bold,
+                        ..Font::DEFAULT
+                    })
+                    .color(palette.text),
+            );
+            true
+        }
+        RenderNode::Emphasis(children) => {
+            spans.push(
+                span(children_text(children))
+                    .font(Font {
+                        style: Style::Italic,
+                        ..Font::DEFAULT
+                    })
+                    .color(palette.text),
+            );
+            true
+        }
         RenderNode::Link { href, children } => {
             let label = children_text(children);
             let display = if label.trim().is_empty() {
@@ -818,81 +1008,48 @@ fn render_inline_node<'a>(
             } else {
                 label
             };
-            button(text(display).size(14).color(crate::theme::ACCENT))
-                .padding(0)
-                .style(button::text)
-                .on_press(Message::LinkClicked(href.clone()))
-                .into()
+            spans.push(
+                span(display)
+                    .color(palette.accent)
+                    .underline(true)
+                    .link(Message::LinkClicked(href.clone())),
+            );
+            true
         }
-        RenderNode::Image(source) => image_label(source, attachments),
-        RenderNode::Strong(children) => {
-            inline_text(children, Weight::Bold, Style::Normal, crate::theme::TEXT)
+        RenderNode::LineBreak => {
+            spans.push(span("\n"));
+            true
         }
-        RenderNode::Emphasis(children) => {
-            inline_text(children, Weight::Normal, Style::Italic, crate::theme::TEXT)
-        }
-        RenderNode::LineBreak => text(" ").width(Length::Fixed(1.0)).into(),
-        other => render_node(
-            other,
-            attachments,
-            expanded_quotes,
-            quote_counter,
-            emphasize_header,
-        ),
+        _ => false,
     }
 }
 
-fn render_styled_inline<'a>(
-    children: &'a [RenderNode],
-    weight: Weight,
-    style: Style,
-) -> Element<'a, Message> {
-    inline_text(children, weight, style, crate::theme::TEXT)
-}
-
-fn inline_text<'a>(
-    children: &'a [RenderNode],
-    weight: Weight,
-    style: Style,
-    color: iced::Color,
-) -> Element<'a, Message> {
-    text(children_text(children))
-        .size(14)
-        .color(color)
-        .font(Font {
-            weight,
-            style,
-            ..Font::DEFAULT
-        })
-        .into()
-}
-
-fn code_inline<'a>(value: &'a str) -> Element<'a, Message> {
+fn code_inline<'a>(value: &'a str, palette: Palette) -> Element<'a, Message> {
     container(
         text(value)
             .size(13)
-            .color(crate::theme::TEXT)
+            .color(palette.text)
             .font(Font::MONOSPACE),
     )
-    .padding([2, 5])
-    .style(|_| container::Style {
-        background: Some(Background::Color(crate::theme::SURFACE_ALT)),
+    .padding([2, 6])
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.surface_alt)),
         border: Border {
             width: 1.0,
-            radius: 4.0.into(),
-            color: crate::theme::BORDER,
+            radius: crate::theme::RADIUS_SM.into(),
+            color: palette.divider,
         },
         ..container::Style::default()
     })
     .into()
 }
 
-fn preformatted_block<'a>(value: &'a str) -> Element<'a, Message> {
+fn preformatted_block<'a>(value: &'a str, palette: Palette) -> Element<'a, Message> {
     container(
         scrollable(
             text(value)
                 .size(13)
-                .color(crate::theme::TEXT)
+                .color(palette.text)
                 .font(Font::MONOSPACE),
         )
         .direction(scrollable::Direction::Both {
@@ -902,12 +1059,12 @@ fn preformatted_block<'a>(value: &'a str) -> Element<'a, Message> {
     )
     .padding(10)
     .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(crate::theme::SURFACE_ALT)),
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.surface_alt)),
         border: Border {
             width: 1.0,
-            radius: 4.0.into(),
-            color: crate::theme::BORDER,
+            radius: crate::theme::RADIUS_MD.into(),
+            color: palette.divider,
         },
         ..container::Style::default()
     })
@@ -919,6 +1076,7 @@ fn table_view<'a>(
     attachments: &'a [AttachmentSummary],
     expanded_quotes: &'a HashSet<usize>,
     quote_counter: &mut usize,
+    palette: Palette,
 ) -> Element<'a, Message> {
     let mut table = column![].spacing(0).width(Length::Fill);
 
@@ -930,6 +1088,7 @@ fn table_view<'a>(
                 attachments,
                 expanded_quotes,
                 quote_counter,
+                palette,
             ));
         }
         table = table.push(table_row);
@@ -937,12 +1096,12 @@ fn table_view<'a>(
 
     container(table)
         .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(crate::theme::SURFACE)),
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.surface)),
             border: Border {
                 width: 1.0,
                 radius: crate::theme::RADIUS_SM.into(),
-                color: crate::theme::BORDER,
+                color: palette.divider,
             },
             ..container::Style::default()
         })
@@ -954,6 +1113,7 @@ fn table_cell<'a>(
     attachments: &'a [AttachmentSummary],
     expanded_quotes: &'a HashSet<usize>,
     quote_counter: &mut usize,
+    palette: Palette,
 ) -> Element<'a, Message> {
     let mut content = column![].spacing(4).width(Length::Fill);
     for node in &cell.nodes {
@@ -963,13 +1123,14 @@ fn table_cell<'a>(
             expanded_quotes,
             quote_counter,
             cell.header,
+            palette,
         ));
     }
 
     let background = if cell.header {
-        crate::theme::SURFACE_ALT
+        palette.surface_alt
     } else {
-        crate::theme::SURFACE
+        palette.surface
     };
 
     container(content)
@@ -980,7 +1141,7 @@ fn table_cell<'a>(
             border: Border {
                 width: 1.0,
                 radius: 0.0.into(),
-                color: crate::theme::BORDER,
+                color: palette.divider,
             },
             ..container::Style::default()
         })
@@ -989,9 +1150,9 @@ fn table_cell<'a>(
 
 fn heading_size(level: u8) -> u16 {
     match level {
-        1 => 22,
-        2 => 19,
-        3 => 17,
+        1 => 21,
+        2 => 18,
+        3 => 16,
         _ => 15,
     }
 }
@@ -999,26 +1160,35 @@ fn heading_size(level: u8) -> u16 {
 fn image_label<'a>(
     source: &'a ImageSource,
     attachments: &'a [AttachmentSummary],
+    palette: Palette,
 ) -> Element<'a, Message> {
     if let Some(attachment) = inline_image_attachment(source, attachments) {
-        return inline_image_attachment_view(attachment);
+        return inline_image_attachment_view(attachment, palette);
     }
 
     match source {
         ImageSource::RemoteUrl(url) if url == "blocked" => {
-            crate::components::attachment::image_placeholder("Remote image blocked")
+            crate::components::attachment::image_placeholder("Remote image blocked", palette)
         }
         ImageSource::RemoteUrl(url) => button(crate::components::attachment::chip(
             url,
             "remote image (allowed)",
+            palette,
         ))
         .padding(0)
-        .style(button::text)
+        .style(move |_, _| button::Style {
+            background: None,
+            text_color: palette.text,
+            border: Border::default(),
+            shadow: iced::Shadow::default(),
+        })
         .on_press(Message::LinkClicked(url.clone()))
         .into(),
-        ImageSource::Cid(value) => crate::components::attachment::chip(value, "inline image"),
+        ImageSource::Cid(value) => {
+            crate::components::attachment::chip(value, "inline image", palette)
+        }
         ImageSource::Attachment(value) => {
-            crate::components::attachment::chip(value, "attachment image")
+            crate::components::attachment::chip(value, "attachment image", palette)
         }
         ImageSource::LocalPath(value) => {
             if std::path::Path::new(value).exists() {
@@ -1027,7 +1197,7 @@ fn image_label<'a>(
                     .padding(8)
                     .into()
             } else {
-                crate::components::attachment::chip(value, "image")
+                crate::components::attachment::chip(value, "image", palette)
             }
         }
     }
@@ -1059,7 +1229,10 @@ fn inline_image_attachment<'a>(
     }
 }
 
-fn inline_image_attachment_view<'a>(attachment: &'a AttachmentSummary) -> Element<'a, Message> {
+fn inline_image_attachment_view<'a>(
+    attachment: &'a AttachmentSummary,
+    palette: Palette,
+) -> Element<'a, Message> {
     if let Some(path) = &attachment.blob_path {
         return container(iced::widget::image(path).content_fit(iced::ContentFit::Contain))
             .width(Length::Fill)
@@ -1067,44 +1240,31 @@ fn inline_image_attachment_view<'a>(attachment: &'a AttachmentSummary) -> Elemen
             .into();
     }
 
-    let mut actions = row![
-        crate::components::action_bar::button_text(
-            "Preview",
-            Message::PreviewAttachment(attachment.id.clone()),
-        ),
-        crate::components::action_bar::button_text(
-            "Open",
-            Message::OpenAttachment(attachment.id.clone())
-        ),
-    ]
-    .spacing(6);
-
-    actions = actions.push(crate::components::action_bar::button_text(
-        "Download",
-        Message::DownloadAttachment(attachment.id.clone()),
-    ));
-
     container(
         row![
-            crate::components::attachment::image_placeholder(&attachment.filename),
-            text("inline image not downloaded")
+            crate::components::attachment::image_placeholder(&attachment.filename, palette),
+            text("Inline image not downloaded")
                 .size(12)
-                .color(crate::theme::TEXT_MUTED),
+                .color(palette.text_muted),
             iced::widget::horizontal_space(),
-            actions,
+            crate::components::action_bar::button_ghost_accent(
+                "Download",
+                Message::DownloadAttachment(attachment.id.clone()),
+                palette,
+            ),
         ]
         .spacing(8)
-        .align_y(iced::Alignment::Center)
+        .align_y(Alignment::Center)
         .width(Length::Fill),
     )
     .padding(8)
     .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(crate::theme::SURFACE_ALT)),
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.surface_alt)),
         border: Border {
             width: 1.0,
-            radius: 4.0.into(),
-            color: crate::theme::BORDER,
+            radius: crate::theme::RADIUS_SM.into(),
+            color: palette.divider,
         },
         ..container::Style::default()
     })

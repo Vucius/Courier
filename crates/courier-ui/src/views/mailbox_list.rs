@@ -2,13 +2,14 @@ use courier_proto::{MailboxId, MailboxRole, MailboxSummary};
 use iced::Element;
 use iced::widget::column;
 
-use crate::app::Message;
+use crate::app::{MailboxScope, Message};
 use crate::components::icon::Icon;
+use crate::theme::Palette;
 
 pub fn view<'a>(
     mailboxes: &'a [MailboxSummary],
-    selected_mailbox: Option<&MailboxId>,
-    selected_mailbox_name: &str,
+    selected_scope: &MailboxScope,
+    palette: Palette,
 ) -> Element<'a, Message> {
     let inbox_unread: u32 = mailboxes
         .iter()
@@ -29,64 +30,80 @@ pub fn view<'a>(
         .iter()
         .find(|m| matches!(m.role, MailboxRole::Trash));
 
+    let sent_unread: u32 = mailboxes
+        .iter()
+        .filter(|m| matches!(m.role, MailboxRole::Sent))
+        .map(|m| m.unread_count)
+        .sum();
+    let drafts_unread: u32 = mailboxes
+        .iter()
+        .filter(|m| matches!(m.role, MailboxRole::Drafts))
+        .map(|m| m.unread_count)
+        .sum();
+    let archive_unread: u32 = mailboxes
+        .iter()
+        .filter(|m| matches!(m.role, MailboxRole::Archive))
+        .map(|m| m.unread_count)
+        .sum();
+    let trash_unread: u32 = mailboxes
+        .iter()
+        .filter(|m| matches!(m.role, MailboxRole::Trash))
+        .map(|m| m.unread_count)
+        .sum();
+
     let mut list = column![
-        crate::components::list::section_label("UNIFIED"),
+        crate::components::list::section_label("FAVORITES", palette),
         mailbox_row(
             "Inbox",
             Icon::Inbox,
-            None,
+            MailboxScope::UnifiedInbox,
             inbox_unread,
-            selected_mailbox.is_none()
-                && (selected_mailbox_name == "Inbox" || selected_mailbox_name == "Unified Inbox"),
+            matches!(selected_scope, MailboxScope::UnifiedInbox),
+            palette,
         ),
         mailbox_row(
             "Starred",
             Icon::Star,
-            None,
+            MailboxScope::Starred,
             0,
-            selected_mailbox_name == "Starred",
+            matches!(selected_scope, MailboxScope::Starred),
+            palette,
         ),
-        mailbox_row(
+        crate::components::list::section_label("MAILBOXES", palette),
+        role_mailbox_row(
             "Sent",
             Icon::Send,
             sent_mailbox.map(|m| &m.id),
-            0,
-            selected_mailbox_name == "Sent"
-                || (sent_mailbox.is_some() && selected_mailbox == sent_mailbox.map(|m| &m.id)),
+            sent_unread,
+            selected_scope,
+            palette,
         ),
-        mailbox_row(
+        role_mailbox_row(
             "Drafts",
             Icon::Drafts,
             drafts_mailbox.map(|m| &m.id),
-            0,
-            selected_mailbox_name == "Drafts"
-                || (drafts_mailbox.is_some() && selected_mailbox == drafts_mailbox.map(|m| &m.id)),
+            drafts_unread,
+            selected_scope,
+            palette,
         ),
-        mailbox_row(
+        role_mailbox_row(
             "Archive",
             Icon::Archive,
             archive_mailbox.map(|m| &m.id),
-            0,
-            selected_mailbox_name == "Archive"
-                || (archive_mailbox.is_some()
-                    && selected_mailbox == archive_mailbox.map(|m| &m.id)),
+            archive_unread,
+            selected_scope,
+            palette,
         ),
-        mailbox_row(
+        role_mailbox_row(
             "Trash",
             Icon::Delete,
             trash_mailbox.map(|m| &m.id),
-            0,
-            selected_mailbox_name == "Trash"
-                || (trash_mailbox.is_some() && selected_mailbox == trash_mailbox.map(|m| &m.id)),
+            trash_unread,
+            selected_scope,
+            palette,
         ),
     ]
-    .spacing(crate::theme::SPACE_SM)
-    .padding(iced::Padding {
-        top: 8.0,
-        right: 8.0,
-        bottom: 16.0,
-        left: 8.0,
-    });
+    .spacing(2);
 
     let custom_mailboxes: Vec<&MailboxSummary> = mailboxes
         .iter()
@@ -94,16 +111,24 @@ pub fn view<'a>(
         .collect();
 
     if !custom_mailboxes.is_empty() {
-        list = list.push(crate::components::surface::divider());
-        list = list.push(crate::components::list::section_label("FOLDERS"));
+        list = list.push(crate::components::list::section_label("FOLDERS", palette));
         for mailbox in custom_mailboxes {
-            let selected = selected_mailbox == Some(&mailbox.id);
+            let scope = MailboxScope::Folder(mailbox.id.clone(), mailbox.name.clone());
+            let selected = matches!(
+                selected_scope,
+                MailboxScope::Folder(id, _) if *id == mailbox.id
+            );
             list = list.push(mailbox_row(
                 &mailbox.name,
-                Icon::Folder,
-                Some(&mailbox.id),
+                if selected {
+                    Icon::FolderOpen
+                } else {
+                    Icon::Folder
+                },
+                scope,
                 mailbox.unread_count,
                 selected,
+                palette,
             ));
         }
     }
@@ -111,30 +136,53 @@ pub fn view<'a>(
     list.into()
 }
 
-fn mailbox_row<'a>(
-    name: &'a str,
+fn role_mailbox_row<'a>(
+    name: &'static str,
     icon: Icon,
     mailbox_id: Option<&'a MailboxId>,
     unread_count: u32,
+    selected_scope: &MailboxScope,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let scope = match mailbox_id {
+        Some(id) => MailboxScope::Folder(id.clone(), name.to_string()),
+        None => MailboxScope::EmptyRole(name.to_string()),
+    };
+    let selected = match (mailbox_id, selected_scope) {
+        (Some(id), MailboxScope::Folder(sel_id, _)) => id == sel_id,
+        (None, MailboxScope::EmptyRole(sel_name)) => sel_name == name,
+        _ => false,
+    };
+
+    mailbox_row(name, icon, scope, unread_count, selected, palette)
+}
+
+fn mailbox_row<'a>(
+    name: &'a str,
+    icon: Icon,
+    scope: MailboxScope,
+    unread_count: u32,
     selected: bool,
+    palette: Palette,
 ) -> Element<'a, Message> {
     let trailing = if unread_count == 0 {
         None
     } else {
-        Some(crate::components::badge::count(unread_count))
+        Some(crate::components::badge::count(unread_count, palette))
     };
 
     let icon_color = if selected {
-        crate::theme::ACCENT
+        palette.accent
     } else {
-        crate::theme::TEXT_MUTED
+        palette.text_muted
     };
 
     crate::components::list::outline_row(
-        icon.view_styled(16.0, icon_color),
+        icon.view_styled(15.0, icon_color),
         name,
         trailing,
         selected,
-        Message::MailboxSelected(mailbox_id.cloned(), name.to_string()),
+        Message::SelectMailboxScope(scope),
+        palette,
     )
 }
