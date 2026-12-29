@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::components::icon::Icon;
 use courier_app::{EngineConfig, EngineHandle, open_with_system_default, spawn_engine};
@@ -2922,10 +2922,117 @@ fn safe_identifier(value: &str) -> String {
         .collect()
 }
 
+const DATA_DIR_NAME: &str = ".courier";
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const BUNDLE_IDENTIFIER: &str = "dev.hephaestus.courier";
+
 fn default_data_dir() -> PathBuf {
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(".courier")
+    let explicit = std::env::var_os("COURIER_DATA_DIR").map(PathBuf::from);
+    let current_exe = std::env::current_exe().ok();
+    let current_dir = std::env::current_dir().ok();
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let platform_app_data = platform_app_data_root(home_dir.as_deref());
+
+    resolve_data_dir(
+        explicit.as_deref(),
+        current_exe.as_deref(),
+        current_dir.as_deref(),
+        home_dir.as_deref(),
+        platform_app_data.as_deref(),
+    )
+}
+
+fn platform_app_data_root(home_dir: Option<&Path>) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        home_dir.map(|home| {
+            home.join("Library")
+                .join("Application Support")
+                .join(BUNDLE_IDENTIFIER)
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(app_data) = std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .filter(|value| !value.is_empty())
+        {
+            Some(PathBuf::from(app_data).join(BUNDLE_IDENTIFIER))
+        } else {
+            home_dir.map(|home| home.join(DATA_DIR_NAME))
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+            Some(PathBuf::from(xdg).join("courier"))
+        } else {
+            home_dir.map(|home| home.join(DATA_DIR_NAME))
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", unix)))]
+    {
+        home_dir.map(|home| home.join(DATA_DIR_NAME))
+    }
+}
+
+fn is_macos_app_bundle_exe(exe: &Path) -> bool {
+    let Some(macos_dir) = exe.parent() else {
+        return false;
+    };
+    if macos_dir.file_name().and_then(|name| name.to_str()) != Some("MacOS") {
+        return false;
+    }
+    let Some(contents_dir) = macos_dir.parent() else {
+        return false;
+    };
+    if contents_dir.file_name().and_then(|name| name.to_str()) != Some("Contents") {
+        return false;
+    }
+    contents_dir
+        .parent()
+        .and_then(|bundle_dir| bundle_dir.extension())
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+}
+
+fn resolve_data_dir(
+    explicit_override: Option<&Path>,
+    current_exe: Option<&Path>,
+    current_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    platform_app_data: Option<&Path>,
+) -> PathBuf {
+    if let Some(path) = explicit_override.filter(|path| !path.as_os_str().is_empty()) {
+        return path.to_path_buf();
+    }
+
+    let launched_from_macos_bundle = current_exe.is_some_and(is_macos_app_bundle_exe);
+
+    if !launched_from_macos_bundle
+        && let Some(cwd) = current_dir
+        && cwd.parent().is_some()
+        && (cwd.join(DATA_DIR_NAME).exists() || cwd.join("Cargo.toml").exists())
+    {
+        return cwd.join(DATA_DIR_NAME);
+    }
+
+    if let Some(app_data) = platform_app_data {
+        return app_data.to_path_buf();
+    }
+
+    if let Some(home) = home_dir {
+        return home.join(DATA_DIR_NAME);
+    }
+
+    current_dir
+        .unwrap_or_else(|| Path::new("."))
+        .join(DATA_DIR_NAME)
 }
 
 fn shortcuts_help_modal<'a>() -> Element<'a, Message> {
@@ -2996,4 +3103,114 @@ fn shortcut_row<'a>(key: &'static str, description: &'static str) -> Element<'a,
     .spacing(12)
     .align_y(iced::Alignment::Center)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "courier-ui-test-{label}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn explicit_data_dir_override_wins() {
+        let resolved = resolve_data_dir(
+            Some(Path::new("/sandbox/custom-courier")),
+            Some(Path::new(
+                "/Applications/Courier.app/Contents/MacOS/courier-ui",
+            )),
+            Some(Path::new("/")),
+            Some(Path::new("/sandbox/home")),
+            Some(Path::new(
+                "/sandbox/home/Library/Application Support/dev.hephaestus.courier",
+            )),
+        );
+        assert_eq!(resolved, PathBuf::from("/sandbox/custom-courier"));
+    }
+
+    #[test]
+    fn macos_app_bundle_never_uses_root_or_cwd() {
+        assert!(is_macos_app_bundle_exe(Path::new(
+            "/Applications/Courier.app/Contents/MacOS/courier-ui"
+        )));
+        assert!(!is_macos_app_bundle_exe(Path::new(
+            "/sandbox/Courier/target/release/courier-ui"
+        )));
+
+        let app_support =
+            PathBuf::from("/sandbox/home/Library/Application Support/dev.hephaestus.courier");
+        let resolved = resolve_data_dir(
+            None,
+            Some(Path::new(
+                "/Applications/Courier.app/Contents/MacOS/courier-ui",
+            )),
+            Some(Path::new("/")),
+            Some(Path::new("/sandbox/home")),
+            Some(&app_support),
+        );
+        assert_eq!(resolved, app_support);
+    }
+
+    #[test]
+    fn dev_checkout_keeps_local_dot_courier_dir() {
+        let temp_repo = unique_test_dir("dev-repo");
+        std::fs::create_dir_all(&temp_repo).expect("create temp repo dir");
+        std::fs::write(temp_repo.join("Cargo.toml"), "[workspace]\n")
+            .expect("write dummy Cargo.toml");
+
+        let resolved = resolve_data_dir(
+            None,
+            Some(&temp_repo.join("target/debug/courier-ui")),
+            Some(&temp_repo),
+            Some(Path::new("/sandbox/home")),
+            Some(Path::new(
+                "/sandbox/home/Library/Application Support/dev.hephaestus.courier",
+            )),
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_repo);
+        assert_eq!(resolved, temp_repo.join(".courier"));
+    }
+
+    #[test]
+    fn existing_cwd_dot_courier_is_preserved_for_standalone_binary() {
+        let temp_portable = unique_test_dir("portable");
+        std::fs::create_dir_all(temp_portable.join(".courier")).expect("create temp .courier dir");
+
+        let resolved = resolve_data_dir(
+            None,
+            Some(&temp_portable.join("courier-ui")),
+            Some(&temp_portable),
+            Some(Path::new("/sandbox/home")),
+            Some(Path::new(
+                "/sandbox/home/Library/Application Support/dev.hephaestus.courier",
+            )),
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_portable);
+        assert_eq!(resolved, temp_portable.join(".courier"));
+    }
+
+    #[test]
+    fn standalone_binary_in_root_falls_back_to_platform_app_data() {
+        let app_support =
+            PathBuf::from("/sandbox/home/Library/Application Support/dev.hephaestus.courier");
+        let resolved = resolve_data_dir(
+            None,
+            Some(Path::new("/usr/bin/courier-ui")),
+            Some(Path::new("/")),
+            Some(Path::new("/sandbox/home")),
+            Some(&app_support),
+        );
+        assert_eq!(resolved, app_support);
+    }
 }

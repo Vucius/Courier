@@ -112,14 +112,22 @@ function Build-MacosInstaller {
     }
 
     $hdiutil = Require-Command "hdiutil"
+    $codesign = Require-Command "codesign"
     $bundleName = $manifest.artifacts.macos.bundle
     $artifact = Join-Path $OutputDir (Expand-ArtifactName $manifest.artifacts.macos.dmg)
-    $appRoot = Join-Path $OutputDir $bundleName
+    $dmgStage = Join-Path $OutputDir "macos-dmg-stage"
+    if (Test-Path -LiteralPath $dmgStage) {
+        Remove-Item -LiteralPath $dmgStage -Recurse -Force
+    }
+    $appRoot = Join-Path $dmgStage $bundleName
     $contents = Join-Path $appRoot "Contents"
     $macos = Join-Path $contents "MacOS"
     $resources = Join-Path $contents "Resources"
     New-Item -ItemType Directory -Force -Path $macos, $resources | Out-Null
-    Copy-Required $unixBinary (Join-Path $macos $binaryName)
+
+    $stagedBinary = Join-Path $macos $binaryName
+    Copy-Required $unixBinary $stagedBinary
+    chmod +x $stagedBinary
     Copy-Required (Join-Path $Root "packaging/icons/courier.icns") (Join-Path $resources "courier.icns")
 
     @"
@@ -136,18 +144,49 @@ function Build-MacosInstaller {
   <key>CFBundleShortVersionString</key><string>$Version</string>
   <key>CFBundleVersion</key><string>$Version</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+  <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
 "@ | Set-Content -LiteralPath (Join-Path $contents "Info.plist") -Encoding UTF8
 
+    $signIdentity = if ([string]::IsNullOrWhiteSpace($env:COURIER_MACOS_SIGN_IDENTITY)) {
+        "-"
+    } else {
+        $env:COURIER_MACOS_SIGN_IDENTITY.Trim()
+    }
+
+    if ($signIdentity -eq "-") {
+        & $codesign --force --deep --sign - $appRoot
+    } else {
+        & $codesign --force --deep --options runtime --timestamp --sign $signIdentity $appRoot
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw "codesign failed for $appRoot with exit code $LASTEXITCODE"
+    }
+
+    & $codesign --verify --deep --strict --verbose=2 $appRoot
+    if ($LASTEXITCODE -ne 0) {
+        throw "codesign verification failed for $appRoot with exit code $LASTEXITCODE"
+    }
+
+    ln -sfn /Applications (Join-Path $dmgStage "Applications")
+
     if (Test-Path -LiteralPath $artifact) {
         Remove-Item -LiteralPath $artifact -Force
     }
-    & $hdiutil create -volname $manifest.name -srcfolder $appRoot -ov -format UDZO $artifact
+    & $hdiutil create -volname $manifest.name -srcfolder $dmgStage -ov -format UDZO $artifact
     if ($LASTEXITCODE -ne 0) {
         throw "hdiutil failed with exit code $LASTEXITCODE"
     }
-    Write-Host "Built macOS installer: $artifact"
+
+    if ($signIdentity -ne "-") {
+        & $codesign --force --timestamp --sign $signIdentity $artifact
+        if ($LASTEXITCODE -ne 0) {
+            throw "codesign failed for $artifact with exit code $LASTEXITCODE"
+        }
+    }
+
+    Write-Host "Built macOS installer: $artifact (sign identity: $signIdentity)"
 }
 
 function Build-LinuxInstallers {
@@ -200,9 +239,22 @@ function Build-AppImage($appDir) {
         return
     }
     $artifact = Join-Path $OutputDir (Expand-ArtifactName $manifest.artifacts.linux.appimage)
-    & $appImageTool.Source $appDir $artifact
-    if ($LASTEXITCODE -ne 0) {
-        throw "appimagetool failed with exit code $LASTEXITCODE"
+    $prevArch = $env:ARCH
+    $prevExtract = $env:APPIMAGE_EXTRACT_AND_RUN
+    try {
+        if ([string]::IsNullOrWhiteSpace($env:ARCH)) {
+            $env:ARCH = "x86_64"
+        }
+        if ([string]::IsNullOrWhiteSpace($env:APPIMAGE_EXTRACT_AND_RUN)) {
+            $env:APPIMAGE_EXTRACT_AND_RUN = "1"
+        }
+        & $appImageTool.Source $appDir $artifact
+        if ($LASTEXITCODE -ne 0) {
+            throw "appimagetool failed with exit code $LASTEXITCODE"
+        }
+    } finally {
+        $env:ARCH = $prevArch
+        $env:APPIMAGE_EXTRACT_AND_RUN = $prevExtract
     }
     Write-Host "Built AppImage: $artifact"
 }

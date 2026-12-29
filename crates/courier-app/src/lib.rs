@@ -95,7 +95,13 @@ pub fn spawn_engine(config: EngineConfig) -> (EngineHandle, JoinHandle<Result<()
         pending_oauth2: HashMap::new(),
         network_online: true,
     };
-    let join = tokio::spawn(runtime.run());
+    let join = tokio::spawn(async move {
+        let result = runtime.run().await;
+        if let Err(ref error) = result {
+            tracing::error!(error = %error, "engine runtime exited with error");
+        }
+        result
+    });
 
     (handle, join)
 }
