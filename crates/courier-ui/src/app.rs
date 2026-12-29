@@ -1015,6 +1015,15 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::SaveAccount => match account_config_from_form(app) {
             Ok(account) => {
+                if app.editing_account_id.is_none()
+                    && matches!(account.auth_type, AuthType::Password)
+                    && app.account_password.trim().is_empty()
+                {
+                    let error = "Enter the mailbox password or app password".to_string();
+                    app.account_form_error = Some(error.clone());
+                    app.status = error;
+                    return Task::none();
+                }
                 app.account_form_error = None;
                 app.account_post_save_notice = None;
                 let engine = app.engine.clone();
