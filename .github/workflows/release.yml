@@ -24,24 +24,22 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  build-installers:
-    name: Build Installer (${{ matrix.platform }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            platform: macos
-          - os: windows-latest
-            platform: windows
-          - os: ubuntu-latest
-            platform: linux
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      should_build: ${{ steps.guard.outputs.should_build }}
 
     steps:
       - name: Checkout
@@ -73,6 +71,46 @@ jobs:
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Resolved release version: $version (tag $tag)"
 
+      - name: Check for already-published release assets on tag push
+        id: guard
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            if RELEASE_JSON=$(gh release view "$TAG" --json isDraft,assets 2>/dev/null); then
+              IS_DRAFT=$(echo "$RELEASE_JSON" | jq -r '.isDraft')
+              ASSET_COUNT=$(echo "$RELEASE_JSON" | jq -r '.assets | length')
+              if [ "$IS_DRAFT" = "false" ] && [ "$ASSET_COUNT" -gt 0 ]; then
+                echo "Release $TAG is already published with $ASSET_COUNT asset(s); skipping duplicate tag-push build."
+                echo "should_build=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+          fi
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+  build-installers:
+    name: Build Installer (${{ matrix.platform }})
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos
+          - os: windows-latest
+            platform: windows
+          - os: ubuntu-latest
+            platform: linux
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -91,13 +129,45 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y imagemagick librsvg2-bin rpm
+          sudo apt-get install -y imagemagick librsvg2-bin rpm desktop-file-utils
+          APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
+          APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+          curl -fsSL "$APPIMAGETOOL_URL" -o /tmp/appimagetool
+          echo "${APPIMAGETOOL_SHA256}  /tmp/appimagetool" | sha256sum -c -
+          sudo install -m 0755 /tmp/appimagetool /usr/local/bin/appimagetool
+          rm -f /tmp/appimagetool
 
       - name: Install packaging tools (macOS)
         if: matrix.platform == 'macos'
         shell: bash
         run: |
           brew install imagemagick
+
+      - name: Import macOS signing certificate (optional)
+        if: matrix.platform == 'macos'
+        env:
+          APPLE_DEVELOPER_CERTIFICATE_P12: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_P12 }}
+          APPLE_DEVELOPER_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_PASSWORD }}
+          APPLE_DEVELOPER_IDENTITY: ${{ secrets.APPLE_DEVELOPER_IDENTITY }}
+        shell: bash
+        run: |
+          if [ -z "$APPLE_DEVELOPER_CERTIFICATE_P12" ] || [ -z "$APPLE_DEVELOPER_CERTIFICATE_PASSWORD" ] || [ -z "$APPLE_DEVELOPER_IDENTITY" ]; then
+            echo "Apple Developer ID signing secrets not configured; using ad-hoc bundle signing."
+            exit 0
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/courier-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+          echo "$APPLE_DEVELOPER_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_DEVELOPER_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          rm -f "$CERT_PATH"
+          echo "COURIER_MACOS_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          echo "COURIER_MACOS_SIGN_IDENTITY=$APPLE_DEVELOPER_IDENTITY" >> "$GITHUB_ENV"
 
       - name: Install packaging tools (Windows)
         if: matrix.platform == 'windows'
@@ -120,7 +190,41 @@ jobs:
 
       - name: Build platform installer
         shell: pwsh
-        run: ./packaging/build-installers.ps1 -Platform ${{ matrix.platform }} -Version "${{ steps.meta.outputs.version }}"
+        run: ./packaging/build-installers.ps1 -Platform ${{ matrix.platform }} -Version "${{ needs.prepare.outputs.version }}"
+
+      - name: Verify macOS DMG integrity
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          DMG="target/release/installers/Courier-${{ needs.prepare.outputs.version }}-macos.dmg"
+          hdiutil verify "$DMG"
+
+      - name: Notarize and staple macOS DMG (optional)
+        if: matrix.platform == 'macos'
+        env:
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+        shell: bash
+        run: |
+          if [ -z "${COURIER_MACOS_SIGN_IDENTITY:-}" ] || [ -z "$APPLE_NOTARY_APPLE_ID" ] || [ -z "$APPLE_NOTARY_TEAM_ID" ] || [ -z "$APPLE_NOTARY_PASSWORD" ]; then
+            echo "Apple notarization secrets not configured; skipping notarization."
+            exit 0
+          fi
+          DMG="target/release/installers/Courier-${{ needs.prepare.outputs.version }}-macos.dmg"
+          xcrun notarytool submit "$DMG" \
+            --apple-id "$APPLE_NOTARY_APPLE_ID" \
+            --team-id "$APPLE_NOTARY_TEAM_ID" \
+            --password "$APPLE_NOTARY_PASSWORD" \
+            --wait
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
+
+      - name: Cleanup macOS signing keychain
+        if: always() && matrix.platform == 'macos' && env.COURIER_MACOS_KEYCHAIN != ''
+        shell: bash
+        run: |
+          security delete-keychain "$COURIER_MACOS_KEYCHAIN" || true
 
       - name: Collect release assets
         shell: pwsh
@@ -150,32 +254,13 @@ jobs:
 
   publish-release:
     name: Publish Draft GitHub Release
-    needs: build-installers
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release
+    needs: [prepare, build-installers]
+    if: needs.prepare.outputs.should_build == 'true' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish_release)
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-
-      - name: Resolve release metadata
-        id: meta
-        shell: pwsh
-        run: |
-          $raw = "${{ inputs.version }}"
-          if ([string]::IsNullOrWhiteSpace($raw)) {
-            if ("${{ github.ref_type }}" -eq "tag") {
-              $raw = "${{ github.ref_name }}"
-            } else {
-              $cargoToml = Get-Content -Raw -LiteralPath "crates/courier-ui/Cargo.toml"
-              $match = [regex]::Match($cargoToml, '(?m)^\s*version\s*=\s*"([^"]+)"\s*$')
-              $raw = $match.Groups[1].Value
-            }
-          }
-          $version = $raw.Trim().TrimStart('v')
-          $tag = "v$version"
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Download installer artifacts
         uses: actions/download-artifact@v8
@@ -194,9 +279,9 @@ jobs:
       - name: Create or update Draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         shell: bash
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           TITLE="Courier ${TAG}"
           EXTRA_ARGS=()
           if [ "${{ inputs.prerelease }}" = "true" ]; then
@@ -206,10 +291,12 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
+            MACOS_NOTE="> **macOS note**: Community builds without an Apple Developer ID certificate are ad-hoc signed. After dragging \`Courier.app\` to \`/Applications\`, if macOS Gatekeeper blocks first launch on a browser download, run \`xattr -cr /Applications/Courier.app\` once in Terminal."
             gh release create "$TAG" dist/* \
               --draft \
               --target "${{ github.sha }}" \
               --title "$TITLE" \
+              --notes "$MACOS_NOTE" \
               --generate-notes \
               "${EXTRA_ARGS[@]}"
           fi
