@@ -1,5 +1,6 @@
 mod app;
 mod components;
+mod easing;
 mod theme;
 mod views;
 

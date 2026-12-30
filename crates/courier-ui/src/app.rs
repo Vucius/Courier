@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::components::icon::Icon;
+use crate::easing::{CubicBezier, Tween};
 use crate::theme::Palette;
 use courier_app::{EngineConfig, EngineHandle, open_with_system_default, spawn_engine};
 use courier_proto::{
@@ -68,7 +69,24 @@ struct PendingMailAction {
     subject: String,
     kind: PendingMailActionKind,
     seconds_remaining: u8,
+    started_at: Instant,
+    duration: Duration,
 }
+
+impl PendingMailAction {
+    fn remaining_fraction(&self, now: Instant) -> f32 {
+        if self.duration.is_zero() {
+            return 0.0;
+        }
+        let elapsed = now.saturating_duration_since(self.started_at);
+        (1.0 - elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0)
+    }
+}
+
+const UNDO_WINDOW: Duration = Duration::from_secs(5);
+const SEND_CONFIRM_DURATION: Duration = Duration::from_millis(2000);
+const FILTER_TWEEN_DURATION: Duration = Duration::from_millis(160);
+const PROGRESS_TWEEN_DURATION: Duration = Duration::from_millis(180);
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -90,7 +108,7 @@ pub enum Message {
     MarkReadSelected,
     TrashSelected,
     UndoPendingAction,
-    UndoTick,
+    AnimationTick(Instant),
     SearchChanged(String),
     ClearSearch,
     ToggleSearchFilters,
@@ -204,7 +222,11 @@ pub struct App {
     attachment_preview: Option<AttachmentPreview>,
     attachment_open: Option<AttachmentOpenRequest>,
     attachment_transfers: Vec<AttachmentTransfer>,
+    attachment_progress_tweens: HashMap<AttachmentId, Tween>,
+    attachment_progress_snapshot: HashMap<AttachmentId, f32>,
     send_queue: Vec<SendQueueItem>,
+    send_started_at: Option<Instant>,
+    send_sent_until: Option<Instant>,
     conflicts: Vec<ConflictSummary>,
     conflicts_panel_open: bool,
     notifications: Vec<DesktopNotification>,
@@ -213,6 +235,8 @@ pub struct App {
     network_online: bool,
     search_query: String,
     search_filters_open: bool,
+    search_filters_tween: Tween,
+    anim_now: Instant,
     filter_unread: bool,
     filter_has_attachment: bool,
     filter_starred: bool,
@@ -278,7 +302,11 @@ pub fn init() -> (App, Task<Message>) {
         attachment_preview: None,
         attachment_open: None,
         attachment_transfers: Vec::new(),
+        attachment_progress_tweens: HashMap::new(),
+        attachment_progress_snapshot: HashMap::new(),
         send_queue: Vec::new(),
+        send_started_at: None,
+        send_sent_until: None,
         conflicts: Vec::new(),
         conflicts_panel_open: false,
         notifications: Vec::new(),
@@ -293,6 +321,8 @@ pub fn init() -> (App, Task<Message>) {
         network_online: true,
         search_query: String::new(),
         search_filters_open: false,
+        search_filters_tween: Tween::settled(0.0),
+        anim_now: Instant::now(),
         filter_unread: false,
         filter_has_attachment: false,
         filter_starred: false,
@@ -664,12 +694,21 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::UndoTick => {
+        Message::AnimationTick(now) => {
+            app.anim_now = now;
+            if let Some(until) = app.send_sent_until
+                && now >= until
+            {
+                app.send_sent_until = None;
+            }
+            refresh_attachment_progress_snapshot(app, now);
             if let Some(pending) = app.pending_mail_action.as_mut() {
-                if pending.seconds_remaining <= 1 {
+                let elapsed = now.saturating_duration_since(pending.started_at);
+                if elapsed >= pending.duration {
                     return flush_pending_mail_action(app);
                 }
-                pending.seconds_remaining -= 1;
+                let remaining_secs = (pending.duration - elapsed).as_secs_f32().ceil() as u8;
+                pending.seconds_remaining = remaining_secs.max(1);
             }
             Task::none()
         }
@@ -709,23 +748,28 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.filter_unread = false;
             app.filter_has_attachment = false;
             app.filter_starred = false;
+            sync_search_filters_tween(app);
             app.status = "Search cleared".to_string();
             dispatch_list_threads(app)
         }
         Message::ToggleSearchFilters => {
             app.search_filters_open = !app.search_filters_open;
+            sync_search_filters_tween(app);
             Task::none()
         }
         Message::ToggleFilterUnread => {
             app.filter_unread = !app.filter_unread;
+            sync_search_filters_tween(app);
             dispatch_list_threads(app)
         }
         Message::ToggleFilterAttachment => {
             app.filter_has_attachment = !app.filter_has_attachment;
+            sync_search_filters_tween(app);
             dispatch_list_threads(app)
         }
         Message::ToggleFilterStarred => {
             app.filter_starred = !app.filter_starred;
+            sync_search_filters_tween(app);
             dispatch_list_threads(app)
         }
         Message::SelectThread(thread_id) => {
@@ -844,6 +888,12 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 };
                 let engine = app.engine.clone();
                 app.inline_reply_open = false;
+                if app.network_online {
+                    let now = Instant::now();
+                    app.anim_now = now;
+                    app.send_started_at = Some(now);
+                    app.send_sent_until = None;
+                }
                 app.status = if app.network_online {
                     "Sending message (5s Undo available)…".to_string()
                 } else {
@@ -869,6 +919,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::CancelSend(draft_id) => {
             let engine = app.engine.clone();
+            app.send_started_at = None;
             app.status = "Send cancelled".to_string();
             Task::perform(
                 async move {
@@ -1436,8 +1487,11 @@ pub fn subscription(app: &App) -> Subscription<Message> {
         window::close_events().map(Message::WindowClosed),
     ];
 
-    if app.pending_mail_action.is_some() {
-        subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::UndoTick));
+    if has_active_animations(app) {
+        subscriptions.push(
+            iced::time::every(Duration::from_millis(33))
+                .map(|_| Message::AnimationTick(Instant::now())),
+        );
     }
 
     Subscription::batch(subscriptions)
@@ -1514,7 +1568,9 @@ fn main_window_view(app: &App) -> Element<'_, Message> {
     .spacing(0)
     .height(Length::Fill);
 
-    if app.search_filters_open || has_active_filters {
+    let filter_progress = app.search_filters_tween.value_at(app.anim_now);
+    if filter_progress > 0.01 {
+        let strip_height = (34.0 * filter_progress).max(1.0);
         thread_column = thread_column.push(
             container(
                 row![
@@ -1540,10 +1596,12 @@ fn main_window_view(app: &App) -> Element<'_, Message> {
                 .spacing(6)
                 .align_y(Alignment::Center),
             )
+            .height(Length::Fixed(strip_height))
+            .clip(true)
             .padding(iced::Padding {
                 top: 0.0,
                 right: 12.0,
-                bottom: 8.0,
+                bottom: (8.0 * filter_progress).round(),
                 left: 12.0,
             }),
         );
@@ -1610,6 +1668,7 @@ fn main_window_view(app: &App) -> Element<'_, Message> {
                 attachment_preview: app.attachment_preview.as_ref(),
                 attachment_open: app.attachment_open.as_ref(),
                 attachment_transfers: &app.attachment_transfers,
+                attachment_progress_overrides: &app.attachment_progress_snapshot,
                 inline_reply_open: app.inline_reply_open,
                 draft_to: &app.draft_to,
                 draft_subject: &app.draft_subject,
@@ -1987,18 +2046,27 @@ fn global_banners_view(app: &App, palette: Palette) -> Option<Element<'_, Messag
             "{verb} \"{}\" ({}s)",
             pending.subject, pending.seconds_remaining
         );
+        let remaining_frac = pending.remaining_fraction(app.anim_now);
         rows.push(
-            row![
-                Icon::Undo.view_styled(15.0, palette.accent),
-                text(label).size(12).color(palette.text).width(Length::Fill),
-                crate::components::action_bar::button_primary(
-                    "Undo (⌘Z)",
-                    Message::UndoPendingAction,
+            column![
+                row![
+                    Icon::Undo.view_styled(15.0, palette.accent),
+                    text(label).size(12).color(palette.text).width(Length::Fill),
+                    crate::components::action_bar::button_primary(
+                        "Undo (⌘Z)",
+                        Message::UndoPendingAction,
+                        palette,
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                crate::components::progress::countdown_bar(
+                    remaining_frac,
+                    palette.accent_solid,
                     palette,
                 ),
             ]
-            .spacing(10)
-            .align_y(Alignment::Center)
+            .spacing(6)
             .into(),
         );
     }
@@ -2008,23 +2076,46 @@ fn global_banners_view(app: &App, palette: Palette) -> Option<Element<'_, Messag
         .iter()
         .find(|item| item.status == "pending" && item.retry_count == 0)
     {
+        let remaining_frac = app
+            .send_started_at
+            .map(|started| {
+                let elapsed = app.anim_now.saturating_duration_since(started);
+                (1.0 - elapsed.as_secs_f32() / UNDO_WINDOW.as_secs_f32()).clamp(0.0, 1.0)
+            })
+            .unwrap_or(1.0);
         rows.push(
-            row![
-                Icon::Send.view_styled(15.0, palette.accent),
-                text("Sending message…")
-                    .size(12)
-                    .color(palette.text)
-                    .width(Length::Fill),
-                crate::components::action_bar::button_secondary(
-                    "Undo Send",
-                    Message::CancelSend(item.draft_id.clone()),
+            column![
+                row![
+                    Icon::Send.view_styled(15.0, palette.accent),
+                    text("Sending message…")
+                        .size(12)
+                        .color(palette.text)
+                        .width(Length::Fill),
+                    crate::components::action_bar::button_secondary(
+                        "Undo Send",
+                        Message::CancelSend(item.draft_id.clone()),
+                        palette,
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                crate::components::progress::countdown_bar(
+                    remaining_frac,
+                    palette.accent_solid,
                     palette,
                 ),
             ]
-            .spacing(10)
-            .align_y(Alignment::Center)
+            .spacing(6)
             .into(),
         );
+    } else if app
+        .send_sent_until
+        .is_some_and(|until| app.anim_now < until)
+    {
+        rows.push(crate::components::progress::send_confirmation_pill(
+            "Message sent",
+            palette,
+        ));
     }
 
     if !app.network_online {
@@ -2533,12 +2624,16 @@ fn stage_mail_action(app: &mut App, kind: PendingMailActionKind) -> Task<Message
 
     let flush_previous = flush_pending_mail_action(app);
 
+    let now = Instant::now();
+    app.anim_now = now;
     app.pending_mail_action = Some(PendingMailAction {
         message_id,
         thread_id,
         subject,
         kind,
-        seconds_remaining: 5,
+        seconds_remaining: UNDO_WINDOW.as_secs() as u8,
+        started_at: now,
+        duration: UNDO_WINDOW,
     });
     app.selected_body = None;
     app.selected_render = None;
@@ -2796,9 +2891,55 @@ fn handle_engine_event(app: &mut App, event: EngineEvent) -> Task<Message> {
             }
         },
         EngineEvent::AttachmentTransfersUpdated(transfers) => {
+            let now = Instant::now();
+            app.anim_now = now;
+            let active_ids: HashSet<AttachmentId> = transfers
+                .iter()
+                .filter(|t| t.status == courier_proto::AttachmentTransferStatus::Downloading)
+                .map(|t| t.attachment.id.clone())
+                .collect();
+            app.attachment_progress_tweens
+                .retain(|id, _| active_ids.contains(id));
+            for transfer in &transfers {
+                if transfer.status == courier_proto::AttachmentTransferStatus::Downloading {
+                    let target = transfer.progress.clamp(0.0, 1.0);
+                    app.attachment_progress_tweens
+                        .entry(transfer.attachment.id.clone())
+                        .and_modify(|tween| {
+                            tween.retarget(
+                                target,
+                                now,
+                                PROGRESS_TWEEN_DURATION,
+                                CubicBezier::SNAPPY_OUT,
+                            );
+                        })
+                        .or_insert_with(|| {
+                            Tween::new(
+                                0.0,
+                                target,
+                                now,
+                                PROGRESS_TWEEN_DURATION,
+                                CubicBezier::SNAPPY_OUT,
+                            )
+                        });
+                }
+            }
             app.attachment_transfers = transfers;
+            refresh_attachment_progress_snapshot(app, now);
         }
         EngineEvent::SendQueueUpdated(queue) => {
+            let has_pending_initial = queue
+                .iter()
+                .any(|item| item.status == "pending" && item.retry_count == 0);
+            if has_pending_initial {
+                if app.send_started_at.is_none() {
+                    let now = Instant::now();
+                    app.anim_now = now;
+                    app.send_started_at = Some(now);
+                }
+            } else {
+                app.send_started_at = None;
+            }
             app.send_queue = queue;
         }
         EngineEvent::NetworkStatusChanged(status) => {
@@ -2835,8 +2976,12 @@ fn handle_engine_event(app: &mut App, event: EngineEvent) -> Task<Message> {
             app.notification_policy = policy;
         }
         EngineEvent::SendResult { result, .. } => {
+            app.send_started_at = None;
             app.status = match result {
                 Ok(()) => {
+                    let now = Instant::now();
+                    app.anim_now = now;
+                    app.send_sent_until = Some(now + SEND_CONFIRM_DURATION);
                     app.draft_to.clear();
                     app.draft_cc.clear();
                     app.draft_bcc.clear();
@@ -2846,7 +2991,10 @@ fn handle_engine_event(app: &mut App, event: EngineEvent) -> Task<Message> {
                     app.view_mode = ViewMode::Reader;
                     "Message sent".to_string()
                 }
-                Err(error) => user_facing_error(&format!("Send failed: {error}")),
+                Err(error) => {
+                    app.send_sent_until = None;
+                    user_facing_error(&format!("Send failed: {error}"))
+                }
             };
         }
         EngineEvent::Error(error) => {
@@ -3730,6 +3878,44 @@ fn resolve_data_dir(
         .join(DATA_DIR_NAME)
 }
 
+fn has_active_animations(app: &App) -> bool {
+    let now = app.anim_now;
+    let has_pending_send = app.send_started_at.is_some()
+        && app
+            .send_queue
+            .iter()
+            .any(|item| item.status == "pending" && item.retry_count == 0);
+    app.pending_mail_action.is_some()
+        || has_pending_send
+        || app.send_sent_until.is_some_and(|until| now < until)
+        || app.search_filters_tween.is_active(now)
+        || app
+            .attachment_progress_tweens
+            .values()
+            .any(|tween| tween.is_active(now))
+}
+
+fn sync_search_filters_tween(app: &mut App) {
+    let has_active_filters = app.filter_unread || app.filter_has_attachment || app.filter_starred;
+    let target = if app.search_filters_open || has_active_filters {
+        1.0
+    } else {
+        0.0
+    };
+    let now = Instant::now();
+    app.anim_now = now;
+    app.search_filters_tween
+        .retarget(target, now, FILTER_TWEEN_DURATION, CubicBezier::SNAPPY_OUT);
+}
+
+fn refresh_attachment_progress_snapshot(app: &mut App, now: Instant) {
+    app.attachment_progress_snapshot.clear();
+    for (id, tween) in &app.attachment_progress_tweens {
+        app.attachment_progress_snapshot
+            .insert(id.clone(), tween.value_at(now).clamp(0.0, 1.0));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3931,5 +4117,22 @@ mod tests {
             guess_mime_type(Path::new("archive.unknown")),
             "application/octet-stream"
         );
+    }
+
+    #[test]
+    fn pending_mail_action_remaining_fraction_decays_linearly() {
+        let t0 = Instant::now();
+        let pending = PendingMailAction {
+            message_id: MessageId("msg:1".to_string()),
+            thread_id: ThreadId("thread:1".to_string()),
+            subject: "Invoice".to_string(),
+            kind: PendingMailActionKind::Archive,
+            seconds_remaining: 5,
+            started_at: t0,
+            duration: Duration::from_secs(5),
+        };
+        assert!((pending.remaining_fraction(t0) - 1.0).abs() < 1e-4);
+        assert!((pending.remaining_fraction(t0 + Duration::from_millis(2500)) - 0.5).abs() < 1e-4);
+        assert!((pending.remaining_fraction(t0 + Duration::from_secs(6)) - 0.0).abs() < 1e-4);
     }
 }

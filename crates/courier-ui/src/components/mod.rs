@@ -7,6 +7,7 @@ pub mod form;
 pub mod icon;
 pub mod list;
 pub mod notice;
+pub mod progress;
 pub mod search;
 pub mod status_bar;
 pub mod surface;

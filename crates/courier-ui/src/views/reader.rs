@@ -1,14 +1,14 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use courier_proto::{
-    AttachmentOpenRequest, AttachmentPreview, AttachmentPreviewKind, AttachmentSummary,
-    AttachmentTransfer, AttachmentTransferStatus, MessageBody,
+    AttachmentId, AttachmentOpenRequest, AttachmentPreview, AttachmentPreviewKind,
+    AttachmentSummary, AttachmentTransfer, AttachmentTransferStatus, MessageBody,
 };
 use courier_render::{ImageSource, RenderNode, RenderTree, TableCell};
 use courier_security::{AttachmentRisk, classify_attachment};
 use iced::font::{Style, Weight};
 use iced::widget::{
-    button, column, container, progress_bar, rich_text, row, scrollable, span, text, text_editor,
+    button, column, container, rich_text, row, scrollable, span, text, text_editor,
 };
 use iced::{Alignment, Background, Border, Element, Font, Length};
 
@@ -22,6 +22,7 @@ pub struct ReaderViewState<'a> {
     pub attachment_preview: Option<&'a AttachmentPreview>,
     pub attachment_open: Option<&'a AttachmentOpenRequest>,
     pub attachment_transfers: &'a [AttachmentTransfer],
+    pub attachment_progress_overrides: &'a HashMap<AttachmentId, f32>,
     pub inline_reply_open: bool,
     pub draft_to: &'a str,
     pub draft_subject: &'a str,
@@ -97,6 +98,7 @@ pub fn view<'a>(state: ReaderViewState<'a>) -> Element<'a, Message> {
                     state.attachment_preview,
                     state.attachment_open,
                     state.attachment_transfers,
+                    state.attachment_progress_overrides,
                     palette,
                 ));
                 content = content.push(crate::components::surface::divider(palette));
@@ -213,6 +215,7 @@ fn attachments_view<'a>(
     preview: Option<&'a AttachmentPreview>,
     open_request: Option<&'a AttachmentOpenRequest>,
     transfers: &'a [AttachmentTransfer],
+    progress_overrides: &'a HashMap<AttachmentId, f32>,
     palette: Palette,
 ) -> Element<'a, Message> {
     let mut content = column![crate::components::list::section_label(
@@ -234,7 +237,13 @@ fn attachments_view<'a>(
         let transfer = transfers
             .iter()
             .find(|transfer| transfer.attachment.id == attachment.id);
-        content = content.push(attachment_row(attachment, transfer, palette));
+        let smoothed_progress = progress_overrides.get(&attachment.id).copied();
+        content = content.push(attachment_row(
+            attachment,
+            transfer,
+            smoothed_progress,
+            palette,
+        ));
     }
 
     if let Some(preview) = preview {
@@ -251,6 +260,7 @@ fn attachments_view<'a>(
 fn attachment_row<'a>(
     attachment: &'a AttachmentSummary,
     transfer: Option<&'a AttachmentTransfer>,
+    smoothed_progress: Option<f32>,
     palette: Palette,
 ) -> Element<'a, Message> {
     let status = transfer.map(|transfer| &transfer.status);
@@ -315,15 +325,22 @@ fn attachment_row<'a>(
     .width(Length::Fill);
 
     if is_downloading {
-        let progress = transfer.map(|t| t.progress.clamp(0.0, 1.0)).unwrap_or(0.0);
+        let raw_progress = transfer.map(|t| t.progress.clamp(0.0, 1.0)).unwrap_or(0.0);
+        let progress = smoothed_progress.unwrap_or(raw_progress).clamp(0.0, 1.0);
+        let pct = (progress * 100.0).round() as u8;
         let msg = transfer
             .map(|t| t.message.as_str())
             .unwrap_or("Downloading…");
         block = block.push(
             row![
-                progress_bar(0.0..=1.0, progress)
-                    .width(Length::Fixed(160.0))
-                    .height(Length::Fixed(6.0)),
+                crate::components::progress::thin_bar(
+                    progress,
+                    palette.accent_solid,
+                    palette.divider,
+                    Length::Fixed(160.0),
+                    6.0,
+                ),
+                text(format!("{pct}%")).size(11).color(palette.text),
                 text(msg).size(11).color(palette.text_muted),
             ]
             .spacing(8)
