@@ -1,6 +1,6 @@
-use courier_proto::SendQueueItem;
+use courier_proto::{DraftAttachment, SendQueueItem};
 use iced::widget::{column, container, row, text, text_editor};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Background, Border, Element, Length};
 
 use crate::app::Message;
 use crate::components::icon::Icon;
@@ -15,6 +15,7 @@ pub struct ComposerViewState<'a> {
     pub show_cc_bcc: bool,
     pub subject: &'a str,
     pub body_content: &'a text_editor::Content,
+    pub attachments: &'a [DraftAttachment],
     pub send_queue: &'a [SendQueueItem],
     pub network_online: bool,
     pub palette: Palette,
@@ -66,6 +67,14 @@ pub fn view<'a>(state: ComposerViewState<'a>) -> Element<'a, Message> {
             "New Message",
             row![
                 crate::components::action_bar::button_ghost_with_icon(
+                    "Attach",
+                    Icon::Paperclip,
+                    palette.text,
+                    Message::PickDraftAttachments,
+                    palette,
+                    false,
+                ),
+                crate::components::action_bar::button_ghost_with_icon(
                     "Close",
                     Icon::Close,
                     palette.text_muted,
@@ -114,14 +123,21 @@ pub fn view<'a>(state: ComposerViewState<'a>) -> Element<'a, Message> {
             ));
     }
 
+    content = content.push(crate::components::form::labeled_input(
+        "Subject",
+        "Subject",
+        state.subject,
+        Message::DraftSubjectChanged,
+        palette,
+    ));
+
+    if !state.attachments.is_empty() {
+        content = content
+            .push(crate::components::surface::divider(palette))
+            .push(attachments_strip(state.attachments, palette));
+    }
+
     content = content
-        .push(crate::components::form::labeled_input(
-            "Subject",
-            "Subject",
-            state.subject,
-            Message::DraftSubjectChanged,
-            palette,
-        ))
         .push(crate::components::surface::divider(palette))
         .push(crate::components::form::body_editor(
             state.body_content,
@@ -140,6 +156,76 @@ pub fn view<'a>(state: ComposerViewState<'a>) -> Element<'a, Message> {
         .height(Length::Fill)
         .width(Length::Fill)
         .into()
+}
+
+fn attachments_strip<'a>(
+    attachments: &'a [DraftAttachment],
+    palette: Palette,
+) -> Element<'a, Message> {
+    let mut list = column![].spacing(4);
+    for (index, item) in attachments.iter().enumerate() {
+        let chip = container(
+            row![
+                Icon::Paperclip.view_styled(13.0, palette.text_muted),
+                text(&item.filename)
+                    .size(12)
+                    .color(palette.text)
+                    .width(Length::Fill),
+                text(format_attachment_size(item.size))
+                    .size(11)
+                    .color(palette.text_subtle),
+                crate::components::action_bar::icon_button(
+                    Icon::Close,
+                    palette.text_muted,
+                    "Remove attachment",
+                    Message::RemoveDraftAttachment(index),
+                    palette,
+                    false,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 10])
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.surface_alt)),
+            border: Border {
+                color: palette.border,
+                width: 1.0,
+                radius: crate::theme::RADIUS_SM.into(),
+            },
+            ..container::Style::default()
+        });
+        list = list.push(chip);
+    }
+
+    container(
+        row![
+            text("Attachments")
+                .size(12)
+                .color(palette.text_muted)
+                .width(Length::Fixed(72.0)),
+            list.width(Length::Fill),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Start),
+    )
+    .padding([6, 12])
+    .width(Length::Fill)
+    .into()
+}
+
+fn format_attachment_size(size: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    if size >= MB {
+        format!("{:.1} MB", size as f64 / MB as f64)
+    } else if size >= KB {
+        format!("{:.1} KB", size as f64 / KB as f64)
+    } else {
+        format!("{size} B")
+    }
 }
 
 fn send_queue_view<'a>(queue: &'a [SendQueueItem], palette: Palette) -> Element<'a, Message> {

@@ -29,6 +29,11 @@ pub enum Error {
     UnsupportedQueuedOp(String),
     #[error("draft not found: {0}")]
     DraftNotFound(String),
+    #[error("failed to read attachment '{path}': {source}")]
+    AttachmentIo {
+        path: String,
+        source: std::io::Error,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -196,7 +201,14 @@ where
             .find(|account| account.id == draft.account_id)
             .map(|account| account.email)
             .ok_or_else(|| Error::WorkerNotRunning(draft.account_id.0.clone()))?;
-        let outgoing = outgoing_message_from_draft(&draft, sender);
+        let outgoing = match outgoing_message_from_draft(&draft, sender) {
+            Ok(outgoing) => outgoing,
+            Err(error) => {
+                self.storage
+                    .mark_draft_failed(&draft_id, &error.to_string())?;
+                return Err(error);
+            }
+        };
 
         match self.remote.send_message(outgoing).await {
             Ok(result) => {
@@ -549,7 +561,7 @@ fn unix_timestamp() -> i64 {
         .min(i64::MAX as u64) as i64
 }
 
-fn outgoing_message_from_draft(draft: &DraftMessage, from: String) -> OutgoingMessage {
+fn outgoing_message_from_draft(draft: &DraftMessage, from: String) -> Result<OutgoingMessage> {
     let now_secs = unix_timestamp();
     let now_nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -578,12 +590,8 @@ fn outgoing_message_from_draft(draft: &DraftMessage, from: String) -> OutgoingMe
         headers.push(format!("Cc: {}", sanitize_header_list(&draft.cc)));
     }
 
-    headers.extend([
-        format!("Subject: {encoded_subject}"),
-        "MIME-Version: 1.0".to_string(),
-        "Content-Type: text/plain; charset=utf-8".to_string(),
-        "Content-Transfer-Encoding: 8bit".to_string(),
-    ]);
+    headers.push(format!("Subject: {encoded_subject}"));
+    headers.push("MIME-Version: 1.0".to_string());
 
     let recipients = draft
         .to
@@ -594,12 +602,148 @@ fn outgoing_message_from_draft(draft: &DraftMessage, from: String) -> OutgoingMe
         .filter(|recipient| !recipient.is_empty())
         .collect();
     let normalized_body = normalize_crlf(&draft.body);
-    let rfc822 = format!("{}\r\n\r\n{}", headers.join("\r\n"), normalized_body).into_bytes();
-    OutgoingMessage {
+
+    let rfc822 = if draft.files.is_empty() {
+        headers.push("Content-Type: text/plain; charset=utf-8".to_string());
+        headers.push("Content-Transfer-Encoding: 8bit".to_string());
+        format!("{}\r\n\r\n{}", headers.join("\r\n"), normalized_body).into_bytes()
+    } else {
+        let boundary = format!("----=_CourierPart_{now_nanos}_{safe_id}");
+        headers.push(format!(
+            "Content-Type: multipart/mixed; boundary=\"{boundary}\""
+        ));
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(headers.join("\r\n").as_bytes());
+        payload.extend_from_slice(b"\r\n\r\n");
+
+        // Primary plain-text body part.
+        payload.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        payload.extend_from_slice(
+            b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n",
+        );
+        payload.extend_from_slice(normalized_body.as_bytes());
+        payload.extend_from_slice(b"\r\n");
+
+        for file in &draft.files {
+            let bytes = std::fs::read(&file.path).map_err(|source| Error::AttachmentIo {
+                path: file.path.clone(),
+                source,
+            })?;
+            let mime_type = sanitize_mime_type(&file.mime_type);
+            let clean_name = sanitize_attachment_filename(&file.filename);
+            let ascii_fallback = ascii_filename_fallback(&clean_name);
+            let encoded_param = encode_rfc5987_value(&clean_name);
+            let encoded_name = encode_rfc2047_if_needed(&clean_name);
+
+            payload.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            payload.extend_from_slice(
+                format!(
+                    "Content-Type: {mime_type}; name=\"{}\"\r\n",
+                    escape_quoted_string(&encoded_name)
+                )
+                .as_bytes(),
+            );
+            payload.extend_from_slice(
+                format!(
+                    "Content-Disposition: attachment; filename=\"{}\"; filename*=UTF-8''{}\r\n",
+                    escape_quoted_string(&ascii_fallback),
+                    encoded_param
+                )
+                .as_bytes(),
+            );
+            payload.extend_from_slice(b"Content-Transfer-Encoding: base64\r\n\r\n");
+            payload.extend_from_slice(base64_encode_wrapped(&bytes).as_bytes());
+            payload.extend_from_slice(b"\r\n");
+        }
+
+        payload.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        payload
+    };
+
+    Ok(OutgoingMessage {
         rfc822,
         from,
         recipients,
+    })
+}
+
+fn sanitize_mime_type(value: &str) -> String {
+    let trimmed = sanitize_header(value);
+    if trimmed.contains('/') && !trimmed.contains(';') {
+        trimmed
+    } else {
+        "application/octet-stream".to_string()
     }
+}
+
+fn sanitize_attachment_filename(value: &str) -> String {
+    let cleaned = sanitize_header(value)
+        .replace(['/', '\\'], "_")
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn ascii_filename_fallback(value: &str) -> String {
+    let fallback: String = value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && !matches!(c, '"' | '\\' | ';') {
+                c
+            } else if c == ' ' {
+                ' '
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = fallback.trim();
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '_') {
+        "attachment.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn escape_quoted_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn encode_rfc5987_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for &byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            )
+        {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn base64_encode_wrapped(input: &[u8]) -> String {
+    let encoded = base64_encode(input);
+    if encoded.len() <= 76 {
+        return encoded;
+    }
+    let mut wrapped = String::with_capacity(encoded.len() + (encoded.len() / 76) * 2);
+    for (idx, chunk) in encoded.as_bytes().chunks(76).enumerate() {
+        if idx > 0 {
+            wrapped.push_str("\r\n");
+        }
+        wrapped.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+    }
+    wrapped
 }
 
 fn sender_domain(from: &str) -> String {
@@ -1142,6 +1286,7 @@ mod tests {
             subject: "Send pipeline".to_string(),
             body: "Sending should go through MailRemote.".to_string(),
             attachments: Vec::new(),
+            files: Vec::new(),
         };
 
         storage.upsert_account(&account).expect("upsert account");
@@ -1200,6 +1345,7 @@ mod tests {
             subject: "Retry pipeline".to_string(),
             body: "This send should be retried.".to_string(),
             attachments: Vec::new(),
+            files: Vec::new(),
         };
 
         storage.upsert_account(&account).expect("upsert account");
@@ -1401,9 +1547,11 @@ mod tests {
             subject: "测试邮件：你好世界".to_string(),
             body: "第一行\n第二行\r\n第三行".to_string(),
             attachments: Vec::new(),
+            files: Vec::new(),
         };
 
-        let outgoing = outgoing_message_from_draft(&draft, "alice@example.com".to_string());
+        let outgoing = outgoing_message_from_draft(&draft, "alice@example.com".to_string())
+            .expect("build outgoing");
         let raw = String::from_utf8(outgoing.rfc822).expect("utf-8 rfc822");
 
         assert!(raw.contains("Date: "));
@@ -1424,5 +1572,45 @@ mod tests {
     fn ascii_subject_stays_plain_and_rfc2822_date_formats_known_epoch() {
         assert_eq!(encode_rfc2047_if_needed("Hello Courier"), "Hello Courier");
         assert_eq!(format_rfc2822_utc(0), "Thu, 01 Jan 1970 00:00:00 +0000");
+    }
+
+    #[test]
+    fn outgoing_rfc822_builds_multipart_mixed_with_attachments() {
+        let dir = test_data_dir("outgoing-attachment");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file_path = dir.join("报告 2026.txt");
+        let content = b"Hello attachment content 1234567890!".repeat(4);
+        std::fs::write(&file_path, &content).expect("write attachment");
+
+        let draft = DraftMessage {
+            id: DraftId("draft:att".to_string()),
+            account_id: AccountId("acc:1".to_string()),
+            to: vec!["bob@example.com".to_string()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "With attachment".to_string(),
+            body: "See attached file.".to_string(),
+            attachments: Vec::new(),
+            files: vec![courier_proto::DraftAttachment {
+                path: file_path.to_string_lossy().to_string(),
+                filename: "报告 2026.txt".to_string(),
+                mime_type: "text/plain".to_string(),
+                size: content.len() as u64,
+            }],
+        };
+
+        let outgoing = outgoing_message_from_draft(&draft, "alice@example.com".to_string())
+            .expect("build multipart");
+        let raw = String::from_utf8(outgoing.rfc822).expect("utf-8 multipart");
+
+        assert!(raw.contains("Content-Type: multipart/mixed; boundary=\"----=_CourierPart_"));
+        assert!(raw.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+        assert!(raw.contains("See attached file.\r\n"));
+        assert!(raw.contains("Content-Disposition: attachment;"));
+        assert!(raw.contains("filename*=UTF-8''%E6%8A%A5%E5%91%8A%202026.txt"));
+        assert!(raw.contains("Content-Transfer-Encoding: base64\r\n\r\n"));
+        assert!(raw.contains(&base64_encode_wrapped(&content)));
+
+        std::fs::remove_dir_all(dir).expect("cleanup temp dir");
     }
 }

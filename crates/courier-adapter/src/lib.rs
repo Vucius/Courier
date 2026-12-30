@@ -882,9 +882,57 @@ async fn send_smtp_message(
         .await
         .map_err(|error| Error::Smtp(error.to_string()))?;
 
-    Ok(SendResult {
-        remote_id: Some(format!("smtp:{}:{}", endpoint.host, unix_timestamp())),
-    })
+    let remote_id = Some(format!("smtp:{}:{}", endpoint.host, unix_timestamp()));
+
+    if should_append_sent_copy_via_imap(&account, &plan) {
+        match imap::append_imap_sent_message(
+            account.clone(),
+            plan.clone(),
+            secret_resolver,
+            message.rfc822,
+        )
+        .await
+        {
+            Ok(mailbox) => {
+                tracing::info!(
+                    account_id = %account.id.0,
+                    mailbox = %mailbox,
+                    "appended sent message copy to remote IMAP Sent mailbox"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    account_id = %account.id.0,
+                    error = %error,
+                    "SMTP send succeeded, but IMAP APPEND to Sent mailbox failed; continuing"
+                );
+            }
+        }
+    }
+
+    Ok(SendResult { remote_id })
+}
+
+pub(crate) fn should_append_sent_copy_via_imap(
+    account: &AccountConfig,
+    plan: &ProtocolConnectionPlan,
+) -> bool {
+    let Some(imap_endpoint) = plan.imap_endpoint.as_ref() else {
+        return false;
+    };
+    if matches!(
+        account.provider,
+        ProviderKind::Gmail | ProviderKind::Outlook | ProviderKind::Jmap
+    ) {
+        return false;
+    }
+    let host = imap_endpoint.host.to_ascii_lowercase();
+    !host.contains("gmail.com")
+        && !host.contains("googlemail.com")
+        && !host.contains("office365.com")
+        && !host.contains("outlook.com")
+        && !host.contains("live.com")
+        && !host.contains("hotmail.com")
 }
 
 fn resolve_smtp_auth_secret(
@@ -1827,6 +1875,34 @@ mod tests {
             .expect("matching pdf part");
         assert_eq!(matched.section_spec(), "2");
         assert_eq!(matched.transfer_encoding, "base64");
+    }
+
+    #[test]
+    fn imap_append_sent_policy_skips_auto_saving_providers_and_selects_sent_mailbox() {
+        let generic = account_config(ProviderKind::GenericImap);
+        let generic_plan = ProtocolConnectionPlan::from_account(&generic).expect("generic plan");
+        assert!(should_append_sent_copy_via_imap(&generic, &generic_plan));
+
+        let gmail = account_config(ProviderKind::Gmail);
+        let gmail_plan = ProtocolConnectionPlan::from_account(&gmail).expect("gmail plan");
+        assert!(!should_append_sent_copy_via_imap(&gmail, &gmail_plan));
+
+        let mut manual_gmail = account_config(ProviderKind::GenericImap);
+        manual_gmail.imap_host = "imap.gmail.com".to_string();
+        let manual_gmail_plan =
+            ProtocolConnectionPlan::from_account(&manual_gmail).expect("manual gmail plan");
+        assert!(!should_append_sent_copy_via_imap(
+            &manual_gmail,
+            &manual_gmail_plan
+        ));
+
+        let mailboxes = vec![
+            ("INBOX".to_string(), MailboxRole::Inbox),
+            ("Sent Messages".to_string(), MailboxRole::Sent),
+            ("Trash".to_string(), MailboxRole::Trash),
+        ];
+        assert_eq!(imap::select_sent_mailbox_name(&mailboxes), "Sent Messages");
+        assert_eq!(imap::select_sent_mailbox_name(&[]), "Sent");
     }
 
     fn account_config(provider: ProviderKind) -> AccountConfig {
