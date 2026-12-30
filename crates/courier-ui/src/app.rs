@@ -8,12 +8,14 @@ use courier_app::{EngineConfig, EngineHandle, open_with_system_default, spawn_en
 use courier_proto::{
     AccountConfig, AccountId, AccountState, AttachmentId, AttachmentOpenRequest, AttachmentPreview,
     AttachmentTransfer, AuthType, ConflictResolution, ConflictSummary, CredentialKind,
-    CredentialRef, CredentialSecret, DesktopNotification, DraftId, DraftMessage, EngineCommand,
-    EngineEvent, IdentityConfig, IdentityId, IdentitySummary, MailboxId, MailboxSummary,
-    MessageBody, MessageId, NotificationKind, NotificationPolicyState, ProviderKind, SendQueueItem,
-    ThreadId, ThreadSummary,
+    CredentialRef, CredentialSecret, DesktopNotification, DraftAttachment, DraftId, DraftMessage,
+    EngineCommand, EngineEvent, IdentityConfig, IdentityId, IdentitySummary, MailboxId,
+    MailboxSummary, MessageBody, MessageId, NotificationKind, NotificationPolicyState,
+    ProviderKind, SendQueueItem, ThreadId, ThreadSummary,
 };
-use courier_render::{RenderTree, render_tree_from_html_with_policy, render_tree_from_text};
+use courier_render::{
+    RenderNode, RenderTree, render_tree_from_html_with_policy, render_tree_from_text,
+};
 use iced::futures::SinkExt;
 use iced::keyboard::{Key, Modifiers, key};
 use iced::widget::{button, column, container, row, scrollable, text, text_editor, text_input};
@@ -103,6 +105,9 @@ pub enum Message {
     CycleDraftAccount,
     DraftSubjectChanged(String),
     DraftBodyEdited(text_editor::Action),
+    PickDraftAttachments,
+    DraftAttachmentsPicked(Result<Vec<DraftAttachment>, String>),
+    RemoveDraftAttachment(usize),
     SendDraft,
     RetrySend(DraftId),
     CancelSend(DraftId),
@@ -218,6 +223,7 @@ pub struct App {
     draft_account_index: usize,
     draft_subject: String,
     draft_body_content: text_editor::Content,
+    draft_attachments: Vec<DraftAttachment>,
     draft_seq: u64,
     view_mode: ViewMode,
     inline_reply_open: bool,
@@ -297,6 +303,7 @@ pub fn init() -> (App, Task<Message>) {
         draft_account_index: 0,
         draft_subject: String::new(),
         draft_body_content: text_editor::Content::new(),
+        draft_attachments: Vec::new(),
         draft_seq: 0,
         view_mode: ViewMode::Reader,
         inline_reply_open: false,
@@ -429,6 +436,13 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.reader_more_menu_open = false;
             app.context_thread = None;
             app.narrow_pane_view = NarrowPaneView::Detail;
+            app.draft_to.clear();
+            app.draft_cc.clear();
+            app.draft_bcc.clear();
+            app.show_compose_cc_bcc = false;
+            app.draft_subject.clear();
+            app.draft_body_content = text_editor::Content::new();
+            app.draft_attachments.clear();
             app.status = "Composing new message".to_string();
             Task::none()
         }
@@ -436,10 +450,11 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if let Some(body) = app.selected_body.as_ref() {
                 let reply_to = body.from.clone();
                 let subject = reply_subject(&body.subject);
+                let plain = plain_text_for_quote(body, app.selected_render.as_ref());
                 let text_body = format!(
                     "\n\nOn an earlier message, {} wrote:\n> {}",
                     body.from,
-                    body.body.replace('\n', "\n> ")
+                    plain.replace('\n', "\n> ")
                 );
                 app.view_mode = ViewMode::Compose;
                 app.shortcuts_help_visible = false;
@@ -453,6 +468,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 app.show_compose_cc_bcc = false;
                 app.draft_subject = subject;
                 app.draft_body_content = text_editor::Content::with_text(&text_body);
+                app.draft_attachments.clear();
                 app.status = "Reply draft ready".to_string();
             } else {
                 app.status = "Select a message to reply".to_string();
@@ -473,10 +489,11 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                     }
                 }
                 let subject = reply_subject(&body.subject);
+                let plain = plain_text_for_quote(body, app.selected_render.as_ref());
                 let text_body = format!(
                     "\n\nOn an earlier message, {} wrote:\n> {}",
                     body.from,
-                    body.body.replace('\n', "\n> ")
+                    plain.replace('\n', "\n> ")
                 );
                 app.view_mode = ViewMode::Compose;
                 app.shortcuts_help_visible = false;
@@ -490,6 +507,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 app.show_compose_cc_bcc = !app.draft_cc.is_empty();
                 app.draft_subject = subject;
                 app.draft_body_content = text_editor::Content::with_text(&text_body);
+                app.draft_attachments.clear();
                 app.status = "Reply-all draft ready".to_string();
             } else {
                 app.status = "Select a message to reply".to_string();
@@ -503,13 +521,33 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 } else {
                     format!("Fwd: {}", body.subject)
                 };
+                let plain = plain_text_for_quote(body, app.selected_render.as_ref());
                 let text_body = format!(
                     "\n\n---------- Forwarded message ----------\nFrom: {}\nTo: {}\nSubject: {}\n\n{}",
                     body.from,
                     body.to.join(", "),
                     body.subject,
-                    body.body
+                    plain
                 );
+                let carried_attachments: Vec<DraftAttachment> = body
+                    .attachments
+                    .iter()
+                    .filter(|att| !att.inline)
+                    .filter_map(|att| {
+                        let path = att.blob_path.as_ref()?;
+                        let meta = std::fs::metadata(path).ok()?;
+                        if !meta.is_file() {
+                            return None;
+                        }
+                        Some(DraftAttachment {
+                            path: path.clone(),
+                            filename: att.filename.clone(),
+                            mime_type: att.mime_type.clone(),
+                            size: meta.len(),
+                        })
+                    })
+                    .collect();
+                let carried_count = carried_attachments.len();
                 app.view_mode = ViewMode::Compose;
                 app.shortcuts_help_visible = false;
                 app.inline_reply_open = false;
@@ -522,7 +560,15 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 app.show_compose_cc_bcc = false;
                 app.draft_subject = subject;
                 app.draft_body_content = text_editor::Content::with_text(&text_body);
-                app.status = "Forward draft ready".to_string();
+                app.draft_attachments = carried_attachments;
+                app.status = if carried_count > 0 {
+                    format!(
+                        "Forward draft ready ({carried_count} attachment{} included)",
+                        if carried_count == 1 { "" } else { "s" }
+                    )
+                } else {
+                    "Forward draft ready".to_string()
+                };
             } else {
                 app.status = "Select a message to forward".to_string();
             }
@@ -730,6 +776,53 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.draft_body_content.perform(action);
             Task::none()
         }
+        Message::PickDraftAttachments => {
+            app.status = "Choose file(s) to attach…".to_string();
+            Task::perform(
+                pick_draft_attachment_files(),
+                Message::DraftAttachmentsPicked,
+            )
+        }
+        Message::DraftAttachmentsPicked(result) => {
+            match result {
+                Ok(files) if files.is_empty() => {
+                    app.status = "No files attached".to_string();
+                }
+                Ok(files) => {
+                    let mut added = 0usize;
+                    for file in files {
+                        if !app
+                            .draft_attachments
+                            .iter()
+                            .any(|existing| existing.path == file.path)
+                        {
+                            app.draft_attachments.push(file);
+                            added += 1;
+                        }
+                    }
+                    app.status = if added > 0 {
+                        format!(
+                            "Attached {added} file{} ({} total)",
+                            if added == 1 { "" } else { "s" },
+                            app.draft_attachments.len()
+                        )
+                    } else {
+                        "Selected file(s) already attached".to_string()
+                    };
+                }
+                Err(error) => {
+                    app.status = error;
+                }
+            }
+            Task::none()
+        }
+        Message::RemoveDraftAttachment(index) => {
+            if index < app.draft_attachments.len() {
+                let removed = app.draft_attachments.remove(index);
+                app.status = format!("Removed attachment {}", removed.filename);
+            }
+            Task::none()
+        }
         Message::SendDraft => {
             if app.draft_to.trim().is_empty() {
                 app.status = "Add at least one recipient before sending".to_string();
@@ -747,6 +840,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                     subject: app.draft_subject.clone(),
                     body: body_text,
                     attachments: Vec::new(),
+                    files: app.draft_attachments.clone(),
                 };
                 let engine = app.engine.clone();
                 app.inline_reply_open = false;
@@ -1485,6 +1579,7 @@ fn main_window_view(app: &App) -> Element<'_, Message> {
             show_cc_bcc: app.show_compose_cc_bcc,
             subject: &app.draft_subject,
             body_content: &app.draft_body_content,
+            attachments: &app.draft_attachments,
             send_queue: &app.send_queue,
             network_online: app.network_online,
             palette,
@@ -2747,6 +2842,7 @@ fn handle_engine_event(app: &mut App, event: EngineEvent) -> Task<Message> {
                     app.draft_bcc.clear();
                     app.draft_subject.clear();
                     app.draft_body_content = text_editor::Content::new();
+                    app.draft_attachments.clear();
                     app.view_mode = ViewMode::Reader;
                     "Message sent".to_string()
                 }
@@ -2905,6 +3001,285 @@ fn reply_subject(subject: &str) -> String {
         subject.to_string()
     } else {
         format!("Re: {subject}")
+    }
+}
+
+fn plain_text_for_quote(body: &MessageBody, render_tree: Option<&RenderTree>) -> String {
+    if !body.content_type.to_ascii_lowercase().contains("html") {
+        return body.body.clone();
+    }
+    if let Some(tree) = render_tree {
+        let mut out = String::new();
+        collect_render_nodes_text(&tree.nodes, &mut out);
+        let trimmed = out.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let fallback = render_tree_from_html_with_policy(&body.body, false);
+    let mut out = String::new();
+    collect_render_nodes_text(&fallback.nodes, &mut out);
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        body.body.clone()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn push_inline_text(out: &mut String, piece: &str) {
+    if piece.is_empty() {
+        return;
+    }
+    if let (Some(prev), Some(next)) = (out.chars().last(), piece.chars().next())
+        && !prev.is_whitespace()
+        && !next.is_whitespace()
+        && !matches!(next, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}')
+        && !matches!(prev, '(' | '[' | '{')
+    {
+        out.push(' ');
+    }
+    out.push_str(piece);
+}
+
+fn collect_render_nodes_text(nodes: &[RenderNode], out: &mut String) {
+    for node in nodes {
+        match node {
+            RenderNode::Text(value) | RenderNode::Code(value) => push_inline_text(out, value),
+            RenderNode::Preformatted(value) => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(value);
+                out.push('\n');
+            }
+            RenderNode::Paragraph(children) | RenderNode::Heading { children, .. } => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                collect_render_nodes_text(children, out);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            RenderNode::Link { href, children } => {
+                let start = out.len();
+                collect_render_nodes_text(children, out);
+                if out.len() == start {
+                    push_inline_text(out, href);
+                }
+            }
+            RenderNode::Strong(children) | RenderNode::Emphasis(children) => {
+                collect_render_nodes_text(children, out);
+            }
+            RenderNode::BlockQuote { children, .. } => {
+                let mut inner = String::new();
+                collect_render_nodes_text(children, &mut inner);
+                for line in inner.trim().lines() {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str("> ");
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            RenderNode::List { ordered, items } => {
+                for (index, item) in items.iter().enumerate() {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    if *ordered {
+                        out.push_str(&format!("{}. ", index + 1));
+                    } else {
+                        out.push_str("- ");
+                    }
+                    collect_render_nodes_text(item, out);
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+            }
+            RenderNode::Table { rows } => {
+                for row in rows {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    for (idx, cell) in row.cells.iter().enumerate() {
+                        if idx > 0 {
+                            out.push_str(" | ");
+                        }
+                        collect_render_nodes_text(&cell.nodes, out);
+                    }
+                    out.push('\n');
+                }
+            }
+            RenderNode::HorizontalRule => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str("---\n");
+            }
+            RenderNode::LineBreak => out.push('\n'),
+            RenderNode::Image(_) => {}
+        }
+    }
+}
+
+const MAX_DRAFT_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
+async fn pick_draft_attachment_files() -> Result<Vec<DraftAttachment>, String> {
+    let paths = pick_os_file_paths().await?;
+    let mut attachments = Vec::new();
+    for path in paths {
+        let meta = std::fs::metadata(&path)
+            .map_err(|error| format!("Cannot read attachment '{}': {error}", path.display()))?;
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.len() > MAX_DRAFT_ATTACHMENT_BYTES {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+            return Err(format!("Attachment '{name}' exceeds the 25 MB size limit"));
+        }
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment.bin")
+            .to_string();
+        attachments.push(DraftAttachment {
+            path: path.to_string_lossy().to_string(),
+            mime_type: guess_mime_type(&path).to_string(),
+            filename,
+            size: meta.len(),
+        });
+    }
+    Ok(attachments)
+}
+
+async fn pick_os_file_paths() -> Result<Vec<PathBuf>, String> {
+    tokio::task::spawn_blocking(pick_os_file_paths_blocking)
+        .await
+        .map_err(|error| format!("File chooser task failed: {error}"))?
+}
+
+fn pick_os_file_paths_blocking() -> Result<Vec<PathBuf>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+set chosen to choose file with prompt "Attach files" with multiple selections allowed
+set outputText to ""
+repeat with itemRef in chosen
+    set outputText to outputText & POSIX path of itemRef & linefeed
+end repeat
+return outputText
+"#;
+        let output = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .map_err(|error| format!("Failed to open file chooser: {error}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("cancel") {
+                return Ok(Vec::new());
+            }
+            return Err(format!("File chooser failed: {}", stderr.trim()));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .collect())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dialog = New-Object System.Windows.Forms.OpenFileDialog
+$dialog.Title = 'Attach files'
+$dialog.Multiselect = $true
+if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    $dialog.FileNames -join "`n"
+}
+"#;
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            .map_err(|error| format!("Failed to open file chooser: {error}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("File chooser failed: {}", stderr.trim()));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .collect())
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let output = match std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--multiple",
+                "--separator=\n",
+                "--title=Attach files",
+            ])
+            .output()
+        {
+            Ok(output) => output,
+            Err(_) => std::process::Command::new("kdialog")
+                .args(["--getopenfilename", "--multiple", "--separate-output"])
+                .output()
+                .map_err(|error| format!("No file picker available (zenity/kdialog): {error}"))?,
+        };
+        if !output.status.success() {
+            return Ok(Vec::new());
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .collect())
+    }
+}
+
+fn guess_mime_type(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("pdf") => "application/pdf",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("txt" | "log") => "text/plain",
+        Some("md") => "text/markdown",
+        Some("csv") => "text/csv",
+        Some("html" | "htm") => "text/html",
+        Some("json") => "application/json",
+        Some("xml") => "application/xml",
+        Some("zip") => "application/zip",
+        Some("gz" | "tgz") => "application/gzip",
+        Some("doc") => "application/msword",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        Some("eml") => "message/rfc822",
+        _ => "application/octet-stream",
     }
 }
 
@@ -3524,5 +3899,37 @@ mod tests {
         let a = next_draft_id(1);
         let b = next_draft_id(2);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn plain_text_for_quote_strips_html_markup_cleanly() {
+        let html_body = MessageBody {
+            id: MessageId("msg:1".to_string()),
+            thread_id: ThreadId("thread:1".to_string()),
+            subject: "Quarterly Update".to_string(),
+            from: "alice@example.com".to_string(),
+            to: vec!["bob@example.com".to_string()],
+            content_type: "text/html".to_string(),
+            body: "<html><body><p>Hello <b>Bob</b>,</p><p>See the update.</p></body></html>"
+                .to_string(),
+            attachments: Vec::new(),
+        };
+        let tree = render_tree_from_html_with_policy(&html_body.body, false);
+        let plain = plain_text_for_quote(&html_body, Some(&tree));
+        assert!(plain.contains("Hello Bob,"));
+        assert!(plain.contains("See the update."));
+        assert!(!plain.contains("<html>"));
+        assert!(!plain.contains("<b>"));
+    }
+
+    #[test]
+    fn guess_mime_type_maps_common_extensions() {
+        assert_eq!(guess_mime_type(Path::new("report.pdf")), "application/pdf");
+        assert_eq!(guess_mime_type(Path::new("photo.JPG")), "image/jpeg");
+        assert_eq!(guess_mime_type(Path::new("notes.txt")), "text/plain");
+        assert_eq!(
+            guess_mime_type(Path::new("archive.unknown")),
+            "application/octet-stream"
+        );
     }
 }

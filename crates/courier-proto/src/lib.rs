@@ -333,6 +333,14 @@ pub struct NetworkStatus {
     pub checked_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftAttachment {
+    pub path: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DraftMessage {
     pub id: DraftId,
@@ -343,6 +351,8 @@ pub struct DraftMessage {
     pub subject: String,
     pub body: String,
     pub attachments: Vec<AttachmentId>,
+    #[serde(default)]
+    pub files: Vec<DraftAttachment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

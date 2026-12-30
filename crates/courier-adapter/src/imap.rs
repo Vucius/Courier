@@ -5,7 +5,7 @@ use async_imap::imap_proto::types::{BodyStructure, ContentEncoding, SectionPath}
 use async_imap::types::NameAttribute;
 use courier_domain::SyncCursor;
 use courier_mime::{BodyKind, ParsedHeaders, decode_transfer_encoding, parse_rfc822};
-use courier_proto::{AccountConfig, MailboxId, MessageId, ThreadId};
+use courier_proto::{AccountConfig, MailboxId, MailboxRole, MessageId, ThreadId};
 use courier_provider::TransportSecurity;
 use futures_util::TryStreamExt;
 
@@ -601,6 +601,54 @@ pub(crate) async fn wait_for_imap_mailbox_change(
     }
 
     Ok(outcome)
+}
+
+pub(crate) async fn append_imap_sent_message(
+    account: AccountConfig,
+    plan: ProtocolConnectionPlan,
+    secret_resolver: Option<CredentialSecretResolver>,
+    rfc822: Vec<u8>,
+) -> Result<String> {
+    let mut session = open_tls_imap_session(&account, &plan, secret_resolver.as_ref()).await?;
+    let names = session
+        .list(None, Some("*"))
+        .await
+        .map_err(|error| Error::Imap(error.to_string()))?
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(|error| Error::Imap(error.to_string()))?;
+
+    let candidates: Vec<(String, MailboxRole)> = names
+        .into_iter()
+        .filter(|name| {
+            !name
+                .attributes()
+                .iter()
+                .any(|attribute| matches!(attribute, NameAttribute::NoSelect))
+        })
+        .map(|name| {
+            let remote_name = name.name().to_string();
+            let role = remote_mailbox_role(&remote_name, name.attributes());
+            (remote_name, role)
+        })
+        .collect();
+    let sent_mailbox = select_sent_mailbox_name(&candidates);
+
+    session
+        .append(&sent_mailbox, Some("(\\Seen)"), None, &rfc822)
+        .await
+        .map_err(|error| Error::Imap(error.to_string()))?;
+    let _ = session.logout().await;
+
+    Ok(sent_mailbox)
+}
+
+pub(crate) fn select_sent_mailbox_name(mailboxes: &[(String, MailboxRole)]) -> String {
+    mailboxes
+        .iter()
+        .find(|(_, role)| matches!(role, MailboxRole::Sent))
+        .map(|(name, _)| name.clone())
+        .unwrap_or_else(|| "Sent".to_string())
 }
 
 async fn mark_imap_uid_deleted(session: &mut TlsImapSession, uid: u32) -> Result<()> {

@@ -1859,6 +1859,7 @@ impl Storage {
         let snippet = draft_snippet(&draft.body);
         let timestamp = unix_timestamp();
         let message_id = MessageId(format!("sent:{}", draft.id.0));
+        let has_attachment = !draft.attachments.is_empty() || !draft.files.is_empty();
         let thread = ThreadSummary {
             id: ThreadId(format!("thread:sent:{}", draft.id.0)),
             account_id: draft.account_id.clone(),
@@ -1867,7 +1868,7 @@ impl Storage {
             snippet,
             unread: false,
             last_message_ts: timestamp,
-            has_attachment: !draft.attachments.is_empty(),
+            has_attachment,
             is_starred: false,
             to: draft.to.clone(),
         };
@@ -1884,6 +1885,44 @@ impl Storage {
 
         self.upsert_thread(&thread)?;
         self.upsert_message(&sent_mailbox_id, &thread, &body)?;
+
+        if !draft.files.is_empty() {
+            let summaries: Vec<AttachmentSummary> = draft
+                .files
+                .iter()
+                .enumerate()
+                .map(|(index, file)| AttachmentSummary {
+                    id: AttachmentId(format!("sent-att:{}:{index}", draft.id.0)),
+                    filename: file.filename.clone(),
+                    mime_type: file.mime_type.clone(),
+                    size: file.size,
+                    blob_path: None,
+                    content_id: None,
+                    inline: false,
+                })
+                .collect();
+            self.persist_attachment_metadata(&message_id, &summaries)?;
+            for (summary, file) in summaries.iter().zip(draft.files.iter()) {
+                match std::fs::read(&file.path) {
+                    Ok(bytes) => {
+                        if let Err(error) = self.store_attachment_blob(&summary.id, &bytes) {
+                            tracing::debug!(
+                                attachment_id = %summary.id.0,
+                                error = %error,
+                                "failed to persist sent attachment blob copy"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            path = %file.path,
+                            error = %error,
+                            "source attachment file unavailable when persisting local Sent copy"
+                        );
+                    }
+                }
+            }
+        }
 
         Ok(message_id)
     }
@@ -2951,6 +2990,7 @@ mod tests {
             subject: "Draft send".to_string(),
             body: "The send queue should persist a sent copy.".to_string(),
             attachments: Vec::new(),
+            files: Vec::new(),
         };
 
         storage.upsert_account(&account).expect("upsert account");
